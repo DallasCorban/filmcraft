@@ -1391,3 +1391,50 @@ fn a_decode_ahead_thins_out_in_proportion_to_how_little_it_runs_ahead() {
     assert_eq!(thin_share(132, 100), 1.0);
     assert_eq!(thin_share(90, 100), 1.0);
 }
+
+#[test]
+fn replay_refills_a_trimmed_tail_before_the_first_miss() {
+    let s = samples(400, 48, 8, false);
+    let playing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let c = playing_cache(&playing);
+    let frame = |i: usize| index_of(&c.frame(&s, s.pts(i)).expect("picture"));
+    assert_eq!(frame(96), 96);
+    let start = Instant::now();
+    while c.shared.state.lock().unwrap().next < 137 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    playing.store(false, Ordering::Relaxed);
+    {
+        let mut st = c.stop_ahead(c.shared.state.lock().unwrap());
+        // Scale the stop budget to 32 one-pixel pictures. Replay hits the cached
+        // prefix, but the worker has already output the evicted tail.
+        c.trim_to(&mut st, 32 * 4);
+        assert!(st.bytes <= 32 * 4);
+        assert!(st.frames.contains_key(&s.pts(97)));
+        assert!(!st.frames.contains_key(&st.out_max));
+    }
+    playing.store(true, Ordering::Relaxed);
+    assert_eq!(frame(97), 97);
+    assert_eq!(s.resets.load(Ordering::Relaxed), 2, "refill starts on the hit");
+    for i in 98..170 {
+        assert_eq!(frame(i), i);
+    }
+    assert_eq!(s.resets.load(Ordering::Relaxed), 2);
+    // A stop with room for the decoded tail leaves an in-flight decoder
+    // usable even though its input cursor is ahead of the next request.
+    let start = Instant::now();
+    while c.shared.state.lock().unwrap().next < 210 {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::yield_now();
+    }
+    playing.store(false, Ordering::Relaxed);
+    drop(c.stop_ahead(c.shared.state.lock().unwrap()));
+    playing.store(true, Ordering::Relaxed);
+    for i in 170..215 {
+        assert_eq!(frame(i), i);
+    }
+    assert_eq!(s.resets.load(Ordering::Relaxed), 2, "intact tail");
+    playing.store(false, Ordering::Relaxed);
+    assert_eq!(frame(50), 50);
+}

@@ -1173,7 +1173,10 @@ impl GopCache {
     /// last request go.
     fn trim(&self, st: &mut State) {
         let Some(frame_bytes) = st.frames.values().next().map(|f| f.byte_size()) else { return };
-        let budget = self.cache_budget(frame_bytes);
+        self.trim_to(st, self.cache_budget(frame_bytes));
+    }
+
+    fn trim_to(&self, st: &mut State, budget: usize) {
         let before = st.bytes;
         while st.bytes > budget && st.frames.len() > 1 {
             let (Some(&first), Some(&last)) = (st.frames.keys().next(), st.frames.keys().next_back()) else { break };
@@ -1540,6 +1543,19 @@ impl GopCache {
     /// starts when the decoder is already on its way there.
     fn keep_ahead(&self, st: &mut State, s: &dyn VideoSamples, i: usize, draft: bool) {
         if !st.ahead.running && st.decoder.is_some() && Self::near(st, s, i) && !Self::thrashing(st) {
+            // Stop trims around the last request. If the end of the output was
+            // evicted, resuming at next would strand those pictures behind the
+            // worker, paying a private GOP walk for each. Refill once while the
+            // cached prefix still serves playback. Compare output PTS, not the
+            // input cursor: pictures still in flight need no restart.
+            if st.pin < st.out_max && !st.frames.contains_key(&st.out_max) {
+                if ahead_trace() {
+                    eprintln!("ahead-trace {:p} refill at {i} (was {})", Arc::as_ptr(&self.shared), st.next);
+                }
+                if Self::seek(st, s, i).is_err() {
+                    return; // speculative, the cached hit is still good
+                }
+            }
             self.start_ahead(st, draft);
         }
         if st.ahead.running {
