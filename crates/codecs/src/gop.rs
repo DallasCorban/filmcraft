@@ -216,6 +216,21 @@ struct State {
     /// used the decoder since it was made: it is given up as soon as another background request
     /// is done, whatever the caches' recency.
     background: bool,
+    /// The sample the last request wanted (`usize::MAX` before any): with the two before it,
+    /// tells a scrub dragged backwards (see `decode_until`).
+    last_i: usize,
+    /// The samples the two requests before that wanted: with `last_i`, whether a scrub is
+    /// stepping back (twice in a row: frame workers deliver a forward drag's requests slightly
+    /// out of order).
+    prev_i: usize,
+    prev_prev_i: usize,
+}
+
+impl State {
+    /// The last three requests went back (see `prev_i`).
+    fn stepping_back(&self) -> bool {
+        self.prev_prev_i != usize::MAX && self.last_i < self.prev_i && self.prev_i < self.prev_prev_i
+    }
 }
 
 impl State {
@@ -537,6 +552,28 @@ const FRAME_CACHE_CEILING: usize = 384 << 20;
 /// rather than restarting at the sync sample.
 const CONTINUE_THROUGH: usize = 48;
 
+/// Scrub seeks drained after the wanted sample (see `decode_until`).
+static DRAINS: AtomicU64 = AtomicU64::new(0);
+
+/// How many scrub seeks drained the decoder after the wanted sample so far.
+pub fn scrub_drains() -> u64 {
+    DRAINS.load(Ordering::Relaxed)
+}
+
+/// Whether a request stepping back keeps the frames behind it before those ahead (on unless
+/// `FILMCRAFT_SCRUB_KEEP_BEHIND=off`, for comparisons).
+fn keep_behind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("FILMCRAFT_SCRUB_KEEP_BEHIND").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")))
+}
+
+/// Whether a scrub's seek drains the decoder after the wanted sample (on unless
+/// `FILMCRAFT_SCRUB_DRAIN=off`, for comparisons).
+fn scrub_drain() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("FILMCRAFT_SCRUB_DRAIN").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")))
+}
+
 /// Threads that run the caches' decoding (see [`isolated`]); `None` where none can be made.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_pool() -> Option<&'static rayon::ThreadPool> {
@@ -655,6 +692,9 @@ impl GopCache {
                 last_used: Instant::now(),
                 pin: i64::MIN,
                 background: false,
+                last_i: usize::MAX,
+                prev_i: usize::MAX,
+                prev_prev_i: usize::MAX,
             }),
             pool: pool.clone(),
         });
@@ -762,9 +802,12 @@ impl GopCache {
         // decoder can emit a burst past the playhead; pivoting on those pts used to drop the
         // wanted picture and walk the GOP again.
         let pivot = if st.pin != i64::MIN { st.pin } else { pts };
+        // Stepping back (a scrub dragged backwards), the frames behind the request are the next
+        // ones asked for: those ahead of it go first, the window is not kept around it.
+        let back = st.stepping_back() && keep_behind();
         while st.bytes > budget && st.frames.len() > 1 {
             let (Some(&first), Some(&last)) = (st.frames.keys().next(), st.frames.keys().next_back()) else { break };
-            let mut victim = if pivot - first > last - pivot { first } else { last };
+            let mut victim = if (back && last > pivot) || (!back && pivot - first <= last - pivot) { last } else { first };
             if victim == pivot || victim == pts {
                 victim = if victim == first { last } else { first };
                 if victim == pivot || victim == pts {
@@ -883,6 +926,8 @@ impl GopCache {
         let _decoding = DecodingGuard::enter(me);
         st.last_used = Instant::now();
         st.pin = want_pts;
+        let last = std::mem::replace(&mut st.last_i, i);
+        st.prev_prev_i = std::mem::replace(&mut st.prev_i, last);
         let background = filmcraft_media::cancel::background();
         if let Some(frame) = st.cached(want_pts, draft).cloned() {
             HITS.fetch_add(1, Ordering::Relaxed);
@@ -947,6 +992,13 @@ impl GopCache {
         }
         let limit = (i.max(st.next) + 64).min(n);
         let late = late_before.unwrap_or(i64::MIN).min(want_pts);
+        // A scrub dragged backwards restarts at a sync sample for every group of pictures it
+        // enters, and wants nothing after the wanted sample: the decoder is drained right after
+        // it instead of being fed the pictures a hardware decoder holds back before it hands one
+        // out (16 on Media Foundation, about 80 ms of every seek at 4K). Not for a jump or a
+        // forward scrub: a drained run cannot go on, and Play or the next forward frame would
+        // restart it from its sync sample (Play right after a click waited 0.6 s instead of 0.33).
+        let drain_at = (!continuing && st.stepping_back() && scrub_drain()).then_some(i);
         let Some(decoder) = st.decoder.as_mut() else {
             return Err(CodecError::Decode("no video decoder".into()));
         };
@@ -980,6 +1032,10 @@ impl GopCache {
             DECODED.fetch_add(1, Ordering::Relaxed);
             keep(&mut mine, self.store_output(st, out, want_pts));
             if st.cached(want_pts, draft).is_some() {
+                break;
+            }
+            if drain_at == Some(k) {
+                DRAINS.fetch_add(1, Ordering::Relaxed);
                 break;
             }
         }
