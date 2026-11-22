@@ -49,6 +49,14 @@ pub trait VideoDecoder: Send {
     /// on the first picture (the cache's read-behind, `GopCache::read_behind`): it may trade
     /// hold-back for throughput (frame threading). Decoders without such a choice ignore it.
     fn set_bulk(&mut self, _on: bool) {}
+    /// Pro Editor layer: while the host plays, the cache feeds this decoder from a worker of its
+    /// own, ahead of the requests (`GopCache::play_ahead`). For decoders whose pictures cost more
+    /// than a frame's share of the processor when two clips play at once (FFmpeg's software 10-bit
+    /// 4:2:2). False by default: a hardware decoder already keeps ahead of playback, and its
+    /// requests decode as before.
+    fn decodes_ahead(&self) -> bool {
+        false
+    }
     /// Made with fewer worker threads than a decoder for playback gets, because it was made for
     /// background work ([`filmcraft_media::cancel::with_background`]). A request for a monitor
     /// replaces such a decoder.

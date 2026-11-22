@@ -226,6 +226,42 @@ struct State {
     prev_prev_i: usize,
     /// The read-behind of a scrub dragged backwards (see [`GopCache::read_behind`]).
     behind: Behind,
+    /// The decode-ahead while the host plays (see [`GopCache::play_ahead`]).
+    ahead: Ahead,
+}
+
+/// A cache's decode-ahead while the host plays (see [`GopCache::play_ahead`]).
+#[derive(Default)]
+struct Ahead {
+    /// The worker is alive and has the requests' decoder (`State::decoder` is `None` meanwhile;
+    /// `State::next` is the sample it feeds next).
+    running: bool,
+    /// The worker is asked to give the decoder back (a request must seek, or wants the other
+    /// draft mode).
+    stop: bool,
+    /// Samples read for the worker, in decode order from `State::next` on: (pts, data).
+    queue: std::collections::VecDeque<(i64, Vec<u8>)>,
+    /// The sample after the last one queued.
+    queued_to: usize,
+    /// Every sample of the track is queued: the worker flushes the decoder after the last.
+    end: bool,
+    /// The run's draft mode ([`VideoDecoder::set_draft`]).
+    draft: bool,
+    /// The furthest sample a playing request of this run wanted: the worker leaves out the
+    /// non-reference samples more than [`AHEAD_SKIP_BEHIND`] before it (see there).
+    furthest: usize,
+    /// Where the decode-ahead was when a playing request it could not reach last stopped it, and
+    /// when a request went back there (the same file shown in two places at once): see
+    /// [`AHEAD_THRASH`].
+    left: Option<usize>,
+    jumped: Option<Instant>,
+    /// When a playing request last came: the worker stops [`AHEAD_IDLE`] after it.
+    last_req: Option<Instant>,
+    /// The thinning's carry (see [`thin_share`]): non-reference samples owed to be left out,
+    /// fractional, so the ones left out are spread evenly.
+    thin_owed: f64,
+    /// When this run started: it thins out only [`AHEAD_THIN_AFTER`] later.
+    since: Option<Instant>,
 }
 
 /// A cache's read-behind (see [`GopCache::read_behind`]).
@@ -314,6 +350,10 @@ impl State {
     /// Give up the decoder (and the spare intra decoders): the next request that has to decode
     /// makes a new one and restarts at a sync sample. Returned so they are dropped off the lock.
     fn release_decoder(&mut self, pool: &Pool) -> Vec<Box<dyn VideoDecoder>> {
+        if self.ahead.running {
+            // the decode-ahead has the decoder out and is feeding it from `next`: in use
+            return Vec::new();
+        }
         let mut out = std::mem::take(&mut self.spare);
         if let Some(d) = self.decoder.take() {
             pool.decoders.fetch_sub(1, Ordering::Relaxed);
@@ -441,6 +481,8 @@ struct Shared {
     /// Told when the read-behind worker has stored pictures, ended a stretch or has stretches
     /// queued (waited on with `state`).
     behind: Condvar,
+    /// Told when the decode-ahead stored pictures, got samples, was asked to stop, or stopped.
+    ahead: Condvar,
 }
 
 impl Drop for Shared {
@@ -620,6 +662,26 @@ pub struct GopCache {
     budget: usize,
     /// Whether a scrub dragged backwards is decoded behind (see [`Self::read_behind`]).
     read_behind: bool,
+    /// Decode-ahead (Pro Editor layer): while the host plays ([`set_host_playing`]), a worker
+    /// thread takes the requests' decoder and feeds it the clip's samples in order, up to
+    /// [`AHEAD_SAMPLES`] past the furthest frame asked for, with the lock released while each
+    /// sample decodes, and the cache keeps [`PLAY_FRAMES`] pictures, evicting those behind the
+    /// requests first. Requests take their pictures from the cache, or wait for the worker when
+    /// it will reach theirs, and never move the decoder; a request it will not reach (a jump, a
+    /// loop, a frame asked for with time to spare) has the decoder handed back first.
+    ///
+    /// Frame workers used to drive the decoder: each frame's request decoded its way to that
+    /// frame with the lock held, the frames between were evicted (the ordinary budget holds 11
+    /// pictures of 4K 10-bit 4:2:2) before their requests came, and a host compositing two clips
+    /// fetched them one after the other, so two stacked 10-bit clips showed 3 to 6 frames a
+    /// second while their decoders decoded every picture of both. The shape is FilmCraft's open
+    /// #4691 (decode ahead in the cache while playing, lock released per sample, a larger
+    /// playing cache), cut down to what the Pro Editor's host needs (it drops late frames
+    /// itself). `FILMCRAFT_PLAY_AHEAD=off` turns it off, for comparisons.
+    play_ahead: bool,
+    /// Unit tests play without the host: whether this cache's host plays.
+    #[cfg(test)]
+    test_playing: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// The cache reserves room for this many small frames: a frame-threaded decoder runs up to ~2x
@@ -713,6 +775,122 @@ const BEHIND_COVER_MIN: usize = 12;
 /// decodes its own picture instead, without the pictures nothing references. The second
 /// number starts it, the first ends it.
 const BEHIND_SWEEP: (f64, f64) = (0.8, 1.0);
+
+/// `FILMCRAFT_AHEAD_TRACE=1`: one line per decode-ahead start, stop and wait (diagnostics).
+fn ahead_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("FILMCRAFT_AHEAD_TRACE").is_some())
+}
+
+/// Decode-ahead runs started (see [`GopCache::play_ahead`]).
+static AHEAD_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// How many decode-ahead runs playing previews have started so far.
+pub fn play_ahead_runs() -> u64 {
+    AHEAD_RUNS.load(Ordering::Relaxed)
+}
+
+/// Whether a decode-ahead behind the requests thins out (on unless `FILMCRAFT_THIN=off`, for
+/// comparisons; see [`thin_share`]).
+fn thin_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("FILMCRAFT_THIN").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")))
+}
+
+/// Whether a clip decodes ahead on its own while the host plays (on unless
+/// `FILMCRAFT_PLAY_AHEAD=off`, for comparisons).
+fn play_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("FILMCRAFT_PLAY_AHEAD").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")))
+}
+
+/// While playing, the decode-ahead feeds the decoder this many samples past the furthest frame
+/// asked for: a frame-threaded decoder hands a picture out only after a dozen more samples, and
+/// the frames after the request are the next ones wanted.
+const AHEAD_SAMPLES: usize = 40;
+/// The decode-ahead stops this long after the last playing request (playback left this clip; it
+/// stops at once when playing stops). Not shorter: a frame of a heavy stack can take most of a
+/// second, and its clips are asked for once per frame, so a short wait ended the decode-ahead
+/// between frames and each frame decoded its way there again.
+const AHEAD_IDLE: Duration = Duration::from_millis(2000);
+/// While the decode-ahead is more than this many samples behind the furthest frame a playing
+/// request wanted, it leaves out the samples nothing references. The host asks for frames at most
+/// 20 ahead of its clock and never for one 6 behind the furthest it sent, so these frames are
+/// behind its clock: it has passed them. A request for one anyway is decoded apart
+/// ([`GopCache::private_frame`]), never by moving the decoder back.
+const AHEAD_SKIP_BEHIND: usize = 24;
+/// Thinning (Pro Editor, D-2026-12-13-falling-behind): a frame-threaded decoder hands a picture out
+/// about 16 samples after it was fed, so a decode-ahead fed less than this far past the furthest
+/// playing request (it is fed at most [`AHEAD_SAMPLES`] past it) has fewer than 16 pictures made
+/// ahead of it: the host's frames then wait for
+/// the decoder, holding its render lanes (measured: three stacked 10-bit clips, thinned to stay
+/// near the sound, rendered 20 frames a second on 4 lanes each waiting 150 to 200 ms; bands of
+/// 24+16, 32+8 and 36+4 samples gave 26, 28 and 30 a second, 40+1, thinning all or nothing,
+/// froze).
+const AHEAD_THIN_FROM: usize = 32;
+/// ...and over this many samples more of shortfall the share of non-reference samples it leaves
+/// out goes from none to all (see [`thin_share`]).
+const AHEAD_THIN_SPAN: usize = 8;
+/// A playing request for a picture the decode-ahead left out is answered with the nearest picture
+/// before it, no further back than this many frames (see [`GopCache::stand_in`]).
+const AHEAD_STAND_IN_FRAMES: i64 = 4;
+/// A run thins out only this long after it started: a run starts at the sync sample before the
+/// first request, so it starts behind, and the host waits for the first frames anyway (thinning
+/// then would only show the first frames of every play and every cut with stand-ins).
+const AHEAD_THIN_AFTER: Duration = Duration::from_millis(500);
+/// Pictures left out by the thinning that a playing request then got a stand-in for.
+static AHEAD_STAND_INS: AtomicU64 = AtomicU64::new(0);
+
+/// How many playing requests were answered with a stand-in picture (see [`GopCache::stand_in`]).
+pub fn play_ahead_stand_ins() -> u64 {
+    AHEAD_STAND_INS.load(Ordering::Relaxed)
+}
+
+/// The share (0 to 1) of non-reference samples a decode-ahead fed up to sample `next` leaves out
+/// while the furthest playing request is at sample `furthest`: none while it is fed
+/// [`AHEAD_THIN_FROM`] + [`AHEAD_THIN_SPAN`] past it, all once it is fed no further than
+/// [`AHEAD_THIN_FROM`] past it, in proportion between. A decoder slower than the play thins out
+/// just enough to keep up, and a heavy stretch plays every second or third picture of a clip
+/// evenly instead of every picture late (mpv's decoder frame-dropping and FFmpeg's `skip_frame`
+/// nonref do the same, all or nothing).
+fn thin_share(next: usize, furthest: usize) -> f64 {
+    // (`FILMCRAFT_THIN_BAND=<from>,<span>` replaces the two, for tuning)
+    static BAND: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    let (from, span) = *BAND.get_or_init(|| {
+        std::env::var("FILMCRAFT_THIN_BAND")
+            .ok()
+            .and_then(|v| v.split_once(',').and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse::<usize>().ok()?.max(1)))))
+            .unwrap_or((AHEAD_THIN_FROM, AHEAD_THIN_SPAN))
+    });
+    let shortfall = (furthest + from + span) as f64 - next as f64;
+    (shortfall / span as f64).clamp(0.0, 1.0)
+}
+/// A playing request at most this many samples behind the decode-ahead, for a picture it passed,
+/// is decoded apart; one further behind is a jump (another use of the file, a loop).
+const AHEAD_PASSED_BACK: usize = 64;
+/// Samples the decode-ahead left out, and pictures it had passed that a request then asked for.
+static AHEAD_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static AHEAD_PASSED: AtomicU64 = AtomicU64::new(0);
+
+/// How many samples decode-ahead runs left out to catch up, and how many pictures they had
+/// passed were asked for afterwards (each decoded apart).
+pub fn play_ahead_skips() -> (u64, u64) {
+    (AHEAD_SKIPPED.load(Ordering::Relaxed), AHEAD_PASSED.load(Ordering::Relaxed))
+}
+
+/// A playing request the decode-ahead cannot reach, back near where the last such request had
+/// stopped it, is one file shown in two places at once (B-roll cut from the clip under it): one
+/// decoder serves both, and stopping and restarting the decode-ahead between them cost more than
+/// the requests decoding their own frames (holds of 2.2 to 2.5 s against 0.6 s in a 182-clip
+/// edit). The decode-ahead then rests this long. A loop's jump back to its start does not count.
+const AHEAD_THRASH: Duration = Duration::from_millis(3000);
+
+/// While playing, a cache holds this many pictures whatever their size (within the host's
+/// ceiling, [`behind_ceiling`]): the frames the host asks for ahead of the playhead (up to 20),
+/// the decode-ahead past them, and those a frame-threaded decoder has in flight. The ordinary
+/// budget holds 11 pictures of 4K 10-bit 4:2:2, so a frame decoded on the way to one 20 ahead
+/// was evicted before the playhead reached it.
+const PLAY_FRAMES: usize = 80;
 
 /// [`BEHIND_CEILING`], or `FILMCRAFT_SCRUB_BEHIND_MB` when set (for comparisons).
 fn behind_ceiling() -> usize {
@@ -864,13 +1042,25 @@ impl GopCache {
                 prev_i: usize::MAX,
                 prev_prev_i: usize::MAX,
                 behind: Behind::default(),
+                ahead: Ahead::default(),
             }),
             pool: pool.clone(),
             behind: Condvar::new(),
+            ahead: Condvar::new(),
         });
         pool.register(&shared);
         // (unit tests count decoder restarts and samples fed: theirs ask for it)
-        Self { shared, explicit_color, rotation: 0, crop: None, budget: FRAME_CACHE_CEILING, read_behind: !cfg!(test) && read_behind_on() }
+        Self {
+            shared,
+            explicit_color,
+            rotation: 0,
+            crop: None,
+            budget: FRAME_CACHE_CEILING,
+            read_behind: !cfg!(test) && read_behind_on(),
+            play_ahead: !cfg!(test) && play_ahead_on(),
+            #[cfg(test)]
+            test_playing: None,
+        }
     }
 
     /// Turn every decoded frame clockwise by `quarter_turns` × 90° (the container's display
@@ -994,7 +1184,12 @@ impl GopCache {
         } else {
             st.drafts.remove(&pts);
         }
-        let budget = self.cache_budget(f.byte_size()).max(self.behind_budget(st, f.byte_size()));
+        let playing = self.playing_lately(st);
+        let budget = self.cache_budget(f.byte_size()).max(self.behind_budget(st, f.byte_size())).max(if playing {
+            PLAY_FRAMES.saturating_mul(f.byte_size()).min(behind_ceiling())
+        } else {
+            0
+        });
         let before = st.bytes;
         st.bytes += f.byte_size();
         st.raw.remove(&pts);
@@ -1024,8 +1219,19 @@ impl GopCache {
             } else {
                 None
             };
+            // Playing: the pictures behind the requests were shown or passed, and those ahead are
+            // the decode-ahead's, about to be asked for, so a picture ahead goes only when it is
+            // four times further from the request than the earliest one behind (a loop's
+            // jump back leaves the end of the range far ahead).
             let mut victim = match ahead {
                 Some(k) => k,
+                None if playing && !back => {
+                    if pivot.saturating_sub(first) >= last.saturating_sub(pivot) / 4 {
+                        first
+                    } else {
+                        last
+                    }
+                }
                 None if (back && last > pivot) || (!back && pivot - first <= last - pivot) => last,
                 None => first,
             };
@@ -1192,13 +1398,54 @@ impl GopCache {
                 }
             }
         }
-        if let Some(frame) = st.cached(want_pts, draft).cloned() {
+        let playing = self.play_ahead && !background && !st.intra && self.host_playing();
+        // A playing preview takes a draft picture too (a decoder that makes pictures lighter
+        // while the host plays marks them so: the Pro Editor's FFmpeg decoder, 8-bit 4:2:0); a
+        // paused frame gets the full one, decoded again.
+        let take = draft || playing;
+        // decoded ahead: a decoder that asks for it (see `VideoDecoder::decodes_ahead`)
+        let ahead = playing && (st.ahead.running || st.decoder.as_ref().is_some_and(|d| d.decodes_ahead()));
+        if ahead {
+            st.ahead.last_req = Some(Instant::now());
+        }
+        if let Some(frame) = st.cached(want_pts, take).cloned() {
             HITS.fetch_add(1, Ordering::Relaxed);
             // a monitor asking for a frame of a thumbnail's clip makes its decoder one in use
             st.background &= background;
+            if ahead {
+                self.keep_ahead(&mut st, s, i, draft);
+            }
             return Ok(Taken { pts: want_pts, frame, raw: st.raw.contains(&want_pts) });
         }
         MISSES.fetch_add(1, Ordering::Relaxed);
+        // The decode-ahead has the decoder. A playing request for a picture it will reach waits
+        // for it below; any other request needs the decoder back (a seek, the other draft mode,
+        // a frame asked for with time to spare).
+        // (further back is another use of the file, or a loop: a seek, below)
+        if ahead && st.ahead.running && st.start <= i && i < st.next && st.next - i <= AHEAD_PASSED_BACK && want_pts <= st.out_max {
+            if let Some(t) = Self::stand_in(&st, s, want_pts, take) {
+                return Ok(t);
+            }
+            // passed by the decode-ahead (left out to catch up, or evicted): decoded apart, and
+            // the decode-ahead goes on with the frames to come
+            AHEAD_PASSED.fetch_add(1, Ordering::Relaxed);
+            if ahead_trace() {
+                eprintln!("ahead-trace {:p} passed {i} (at {})", Arc::as_ptr(&self.shared), st.next);
+            }
+            drop(st);
+            return Ok(Taken { pts: want_pts, frame: self.private_frame(s, i, want_pts, s.count())?, raw: false });
+        }
+        if st.ahead.running && !(ahead && st.ahead.draft == draft && Self::reaches(&st, s, i, want_pts)) {
+            if ahead {
+                // A jump the decode-ahead cannot follow: a loop, or a second use of this file.
+                // Back to where it was stopped for the last such jump is the second.
+                if st.ahead.left.is_some_and(|p| p.abs_diff(i) <= AHEAD_PASSED_BACK + AHEAD_SAMPLES) {
+                    st.ahead.jumped = Some(Instant::now());
+                }
+                st.ahead.left = Some(st.next);
+            }
+            st = self.stop_ahead(st);
+        }
         // A scrub stepping back is served by the read-behind worker: it decodes the picture's
         // stretch whole on its own decoder (and goes on to the one before), where the requests'
         // decoder would hold this lock for the stretch and keep only the end of it.
@@ -1245,7 +1492,7 @@ impl GopCache {
             // made for a thumbnail (few threads): a monitor gets a full one
             released.extend(st.release_decoder(&self.shared.pool));
         }
-        if st.decoder.is_none() {
+        if st.decoder.is_none() && !st.ahead.running {
             let d = s.make_decoder()?;
             st.intra = d.intra_only();
             st.decoder = Some(d);
@@ -1261,13 +1508,264 @@ impl GopCache {
         if st.intra {
             return self.intra_frame(st, s, i, want_pts);
         }
+        if playing && (st.ahead.running || st.decoder.as_ref().is_some_and(|d| d.decodes_ahead())) {
+            st.ahead.last_req = Some(Instant::now());
+            st = match self.take_from_ahead(st, s, i, want_pts, (draft, take)) {
+                Ok(t) => return t,
+                Err(st) => st,
+            };
+        }
         // with the lock held: see `isolated`
         let st = &mut *st;
-        isolated(|| self.decode_until(st, s, i, want_pts, late_before, draft))
+        isolated(|| self.decode_until(st, s, i, want_pts, late_before, (draft, take)))
+    }
+
+    /// A playing request served from the cache: the decode-ahead keeps going past its frame, or
+    /// starts when the decoder is already on its way there.
+    fn keep_ahead(&self, st: &mut State, s: &dyn VideoSamples, i: usize, draft: bool) {
+        if !st.ahead.running && st.decoder.is_some() && Self::near(st, s, i) && !Self::thrashing(st) {
+            self.start_ahead(st, draft);
+        }
+        if st.ahead.running {
+            self.queue_ahead(st, s, i);
+        }
+    }
+
+    /// A playing request that missed the cache: the decode-ahead (started here, from where the
+    /// frame's run starts or the decoder already is) makes its picture. `Err` hands the lock
+    /// back, with the decoder, when it did not: the request decodes the frame itself. `draft`:
+    /// the decoder's mode, and whether a draft picture serves.
+    fn take_from_ahead<'a>(
+        &self,
+        st: MutexGuard<'a, State>,
+        s: &dyn VideoSamples,
+        i: usize,
+        want_pts: i64,
+        (draft, take): (bool, bool),
+    ) -> Result<crate::Result<Taken>, MutexGuard<'a, State>> {
+        let mut st = st;
+        if !st.ahead.running && Self::thrashing(&st) {
+            return Err(st);
+        }
+        if !st.ahead.running {
+            if !Self::continues(&st, s, i, want_pts)
+                && let Err(e) = Self::seek(&mut st, s, i)
+            {
+                return Ok(Err(e));
+            }
+            if st.decoder.is_some() {
+                self.start_ahead(&mut st, draft);
+            }
+        }
+        if !st.ahead.running {
+            return Err(st);
+        }
+        self.queue_ahead(&mut st, s, i);
+        // (`Err`: the decode-ahead stopped first, or passed the picture: decoded here, as before)
+        let mut st = match self.await_ahead(st, (want_pts, Self::stand_in_from(s, want_pts)), take) {
+            Ok(t) => return Ok(t),
+            Err(st) => st,
+        };
+        if st.ahead.running {
+            st = self.stop_ahead(st);
+        }
+        if st.decoder.is_none() {
+            match s.make_decoder() {
+                Ok(d) => {
+                    st.intra = d.intra_only();
+                    st.decoder = Some(d);
+                    st.next = usize::MAX;
+                    self.shared.pool.decoders.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(e) => return Ok(Err(e)),
+            }
+        }
+        Err(st)
+    }
+
+    /// Whether the host plays a preview ([`set_host_playing`]).
+    fn host_playing(&self) -> bool {
+        #[cfg(test)]
+        if let Some(p) = &self.test_playing {
+            return p.load(Ordering::Relaxed);
+        }
+        host_playing()
+    }
+
+    /// Whether the host has been playing this clip lately: the cache keeps [`PLAY_FRAMES`] then,
+    /// and evicts what is behind the requests first.
+    fn playing_lately(&self, st: &State) -> bool {
+        self.play_ahead && st.ahead.last_req.is_some_and(|t| t.elapsed() < AHEAD_IDLE * 4)
+    }
+
+    /// Whether the running decoder, continuing from where it is, produces the picture of sample
+    /// `i` (`want_pts`): it is positioned in the same run before the sample (or within
+    /// [`CONTINUE_THROUGH`] of its run), or has been fed it and not yet output it.
+    fn continues(st: &State, s: &dyn VideoSamples, i: usize, want_pts: i64) -> bool {
+        let n = s.count();
+        let key = decode_start(s, i);
+        let running = st.next != usize::MAX && st.next <= n && st.start <= key;
+        let near = st.next <= key && key - st.next <= CONTINUE_THROUGH;
+        running && (st.next > key || near) && (i >= st.next || (st.start <= i && want_pts > st.out_max))
+    }
+
+    /// Whether the decode-ahead, running or about to run from the decoder's position, produces
+    /// the picture of sample `i` without a seek ([`Self::continues`], and not after its flush).
+    fn reaches(st: &State, s: &dyn VideoSamples, i: usize, want_pts: i64) -> bool {
+        !(st.ahead.running && st.ahead.end && st.ahead.queue.is_empty() && st.next >= s.count()) && Self::continues(st, s, i, want_pts)
+    }
+
+    /// Playing requests keep sending the decode-ahead elsewhere (see [`AHEAD_THRASH`]): the
+    /// requests decode their own frames for now, as without it.
+    fn thrashing(st: &State) -> bool {
+        st.ahead.jumped.is_some_and(|t| t.elapsed() < AHEAD_THRASH)
+    }
+
+    /// Whether the decoder is positioned near sample `i`, a cached frame, in the same run or one
+    /// it would continue into, and not so far ahead that its pictures would not be kept: worth
+    /// decoding ahead from where it is.
+    fn near(st: &State, s: &dyn VideoSamples, i: usize) -> bool {
+        let key = decode_start(s, i);
+        st.next != usize::MAX && st.next <= s.count() && st.start <= key && key <= st.next.saturating_add(CONTINUE_THROUGH) && st.next <= i + PLAY_FRAMES / 2
+    }
+
+    /// The earliest presentation time a stand-in for `want_pts` may have: [`AHEAD_STAND_IN_FRAMES`]
+    /// frames of the clip's average duration before it.
+    fn stand_in_from(s: &dyn VideoSamples, want_pts: i64) -> i64 {
+        let n = s.count();
+        let dur = if n > 1 { (s.pts(n - 1) - s.pts(0)).abs() / (n as i64 - 1) } else { 0 };
+        want_pts - AHEAD_STAND_IN_FRAMES * dur.max(1)
+    }
+
+    /// Pro Editor (D-2026-12-13-falling-behind): a playing request for a picture the decode-ahead
+    /// passed (left out by the thinning) gets the nearest cached picture before it, within
+    /// [`AHEAD_STAND_IN_FRAMES`]: the clip shows a picture a frame or two old for that frame, as
+    /// a player dropping frames does, instead of decoding it apart from its sync sample.
+    fn stand_in(st: &State, s: &dyn VideoSamples, want_pts: i64, draft: bool) -> Option<Taken> {
+        let t = st.at_or_before(want_pts, draft).filter(|t| t.pts >= Self::stand_in_from(s, want_pts) && t.pts < want_pts)?;
+        AHEAD_STAND_INS.fetch_add(1, Ordering::Relaxed);
+        Some(t)
+    }
+
+    /// Restart the decoder at the sync sample sample `i` decodes from.
+    fn seek(st: &mut State, s: &dyn VideoSamples, i: usize) -> crate::Result<()> {
+        SEEKS.fetch_add(1, Ordering::Relaxed);
+        let key = random_access_at_or_before(s, decode_start(s, i), |data| st.decoder.as_ref().and_then(|d| d.is_random_access(data)))?;
+        if let Some(d) = st.decoder.as_mut() {
+            d.reset();
+        }
+        st.next = key;
+        st.start = key;
+        st.out_max = i64::MIN;
+        Ok(())
+    }
+
+    /// Hand the decoder (positioned at `State::next`) to a decode-ahead worker thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_ahead(&self, st: &mut State, draft: bool) {
+        if st.ahead.running || st.next == usize::MAX {
+            return;
+        }
+        let Some(mut d) = st.decoder.take() else { return };
+        d.set_draft(draft);
+        st.ahead = Ahead {
+            running: true,
+            stop: false,
+            queue: Default::default(),
+            queued_to: st.next,
+            end: false,
+            draft,
+            furthest: 0,
+            left: st.ahead.left,
+            jumped: st.ahead.jumped,
+            last_req: st.ahead.last_req,
+            thin_owed: 0.0,
+            since: Some(Instant::now()),
+        };
+        AHEAD_RUNS.fetch_add(1, Ordering::Relaxed);
+        if ahead_trace() {
+            eprintln!("ahead-trace {:p} start at {} draft {draft}", Arc::as_ptr(&self.shared), st.next);
+        }
+        let worker = AheadWorker { cache: self.handle(), decoder: Some(d), exited: false };
+        // A thread of its own, as the read-behind's (see `top_up`). Not started: the closure is
+        // dropped with the worker, which gives the decoder back.
+        let _ = std::thread::Builder::new().name("decode-ahead".into()).spawn(move || worker.work());
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start_ahead(&self, _st: &mut State, _draft: bool) {}
+
+    /// Read the samples the decode-ahead is to feed, up to [`AHEAD_SAMPLES`] past sample `i`.
+    fn queue_ahead(&self, st: &mut State, s: &dyn VideoSamples, i: usize) {
+        st.ahead.furthest = st.ahead.furthest.max(i);
+        let n = s.count();
+        let to = i.saturating_add(AHEAD_SAMPLES + 1).min(n);
+        let before = st.ahead.queued_to;
+        while st.ahead.queued_to < to {
+            let k = st.ahead.queued_to;
+            let Ok(data) = s.read(k) else { break };
+            st.ahead.queue.push_back((s.pts(k), data));
+            st.ahead.queued_to += 1;
+        }
+        st.ahead.end = st.ahead.queued_to >= n;
+        if st.ahead.queued_to != before {
+            self.shared.ahead.notify_all();
+        }
+    }
+
+    /// Wait for the decode-ahead to produce `want_pts`. `Err` hands the lock back when it stopped
+    /// first (or never will produce it): the request decodes itself.
+    fn await_ahead<'a>(&self, st: MutexGuard<'a, State>, (want_pts, min_pts): (i64, i64), draft: bool) -> Result<crate::Result<Taken>, MutexGuard<'a, State>> {
+        let mut st = st;
+        loop {
+            if let Some(frame) = st.cached(want_pts, draft).cloned() {
+                return Ok(Ok(Taken { pts: want_pts, frame, raw: st.raw.contains(&want_pts) }));
+            }
+            if !st.ahead.running {
+                return Err(st);
+            }
+            // passed without being kept (pictures leave the decoder in presentation order, so it
+            // was evicted, or left out): it will not come
+            if want_pts <= st.out_max {
+                // (left out by the thinning: the picture before it stands in)
+                if let Some(t) = st.at_or_before(want_pts, draft).filter(|t| t.pts >= min_pts) {
+                    AHEAD_STAND_INS.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Ok(t));
+                }
+                return Err(st);
+            }
+            if filmcraft_media::cancel::cancelled() {
+                return Ok(Err(CodecError::Cancelled));
+            }
+            st = self.shared.ahead.wait_timeout(st, Duration::from_millis(10)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    /// Ask the decode-ahead to give the decoder back, and wait until it has.
+    fn stop_ahead<'a>(&self, st: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        let mut st = st;
+        if ahead_trace() {
+            eprintln!("ahead-trace {:p} stop asked at {} (playing {})", Arc::as_ptr(&self.shared), st.next, self.host_playing());
+        }
+        st.ahead.stop = true;
+        self.shared.ahead.notify_all();
+        while st.ahead.running {
+            st = self.shared.ahead.wait_timeout(st, Duration::from_millis(10)).unwrap_or_else(PoisonError::into_inner).0;
+        }
+        st
     }
 
     /// Decode (the lock held) until the frame with `want_pts` (sample `i`) is cached; return it.
-    fn decode_until(&self, st: &mut State, s: &dyn VideoSamples, i: usize, want_pts: i64, late_before: Option<i64>, draft: bool) -> crate::Result<Taken> {
+    /// `draft`: the decoder's mode, and whether a draft picture serves the request.
+    fn decode_until(
+        &self,
+        st: &mut State,
+        s: &dyn VideoSamples,
+        i: usize,
+        want_pts: i64,
+        late_before: Option<i64>,
+        (draft, take): (bool, bool),
+    ) -> crate::Result<Taken> {
         let n = s.count();
         let mut key = decode_start(s, i);
         // Continue the running decoder when it has passed the wanted sample's sync sample and
@@ -1331,7 +1829,7 @@ impl GopCache {
             st.next += 1;
             DECODED.fetch_add(1, Ordering::Relaxed);
             keep(&mut mine, self.store_output(st, out, want_pts));
-            if st.cached(want_pts, draft).is_some() {
+            if st.cached(want_pts, take).is_some() {
                 break;
             }
             if drain_at == Some(k) {
@@ -1339,14 +1837,14 @@ impl GopCache {
                 break;
             }
         }
-        if st.cached(want_pts, draft).is_none() {
+        if st.cached(want_pts, take).is_none() {
             let out = st.decoder.as_mut().map(|d| timed(|| d.flush())).unwrap_or_default();
             keep(&mut mine, self.store_output(st, out, want_pts));
             st.next = usize::MAX;
         }
         // nearest decoded frame at or before the wanted pts (robust to decoder pts quirks); a closer
         // frame of this decode beats an older cached one, and covers the cache having evicted it
-        match (st.at_or_before(want_pts, draft), mine) {
+        match (st.at_or_before(want_pts, take), mine) {
             (Some(c), Some(m)) if m.pts > c.pts => Ok(m),
             (Some(c), _) => Ok(c),
             (None, Some(m)) => Ok(m),
@@ -1363,6 +1861,9 @@ impl GopCache {
             crop: self.crop,
             budget: self.budget,
             read_behind: self.read_behind,
+            play_ahead: self.play_ahead,
+            #[cfg(test)]
+            test_playing: self.test_playing.clone(),
         }
     }
 
@@ -1459,7 +1960,7 @@ impl GopCache {
                 st.behind.queue.push_back(q);
             }
         }
-        st.behind.queue.make_contiguous().sort_by(|a, b| b.start.cmp(&a.start));
+        st.behind.queue.make_contiguous().sort_by_key(|q| std::cmp::Reverse(q.start));
         // (workers waiting for more)
         self.shared.behind.notify_all();
         // A worker for each stretch no waiting worker will take, each with a decoder made here
@@ -1802,6 +2303,156 @@ impl Drop for BehindWorker {
         drop(st);
         self.cache.shared.behind.notify_all();
         drop(queue);
+    }
+}
+
+/// The decode-ahead of a playing clip (see [`GopCache::play_ahead`]): feeds the requests' decoder
+/// the samples queued for it, one by one, with the cache's lock released while each decodes, and
+/// gives the decoder back when asked, when playing stops or leaves the clip, or when it fails.
+#[cfg(not(target_arch = "wasm32"))]
+struct AheadWorker {
+    cache: GopCache,
+    decoder: Option<Box<dyn VideoDecoder>>,
+    /// Ended in order (the decoder given back or dropped): the cache no longer counts it, and
+    /// another run may have started since.
+    exited: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AheadWorker {
+    fn work(mut self) {
+        let Some(mut d) = self.decoder.take() else { return };
+        let shared = self.cache.shared.clone();
+        loop {
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let sample = loop {
+                let idle = !st.ahead.last_req.is_some_and(|t| t.elapsed() < AHEAD_IDLE);
+                if st.ahead.stop || idle || !self.cache.host_playing() {
+                    break None;
+                }
+                if let Some((pts, data)) = st.ahead.queue.pop_front() {
+                    // Far behind the frames asked for (the start of a play, a heavy stretch):
+                    // the pictures nothing references are left out, so the decoder catches up
+                    // instead of delivering every frame late; the host has passed those frames.
+                    // Pro Editor (D-2026-12-13-falling-behind): and short of that, a share of them
+                    // in proportion to how little it runs ahead of the requests ([`thin_share`]),
+                    // spread evenly, so a clip too heavy to decode in full shows fewer pictures,
+                    // steadily, instead of every picture late (`FILMCRAFT_THIN=off` for comparisons).
+                    let disposable = d.is_disposable(&data);
+                    let far = st.next.saturating_add(AHEAD_SKIP_BEHIND) < st.ahead.furthest;
+                    let settled = st.ahead.since.is_some_and(|t| t.elapsed() >= AHEAD_THIN_AFTER);
+                    let thin = disposable && !far && settled && thin_on() && {
+                        st.ahead.thin_owed = (st.ahead.thin_owed + thin_share(st.next, st.ahead.furthest)).min(1.5);
+                        st.ahead.thin_owed >= 1.0
+                    };
+                    if thin {
+                        st.ahead.thin_owed -= 1.0;
+                    }
+                    if (far && disposable) || thin {
+                        st.next += 1;
+                        SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        AHEAD_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    break Some((pts, data));
+                }
+                if st.ahead.end && st.next != usize::MAX {
+                    // every sample is fed: the last pictures come out of the decoder now
+                    break Some((i64::MIN, Vec::new()));
+                }
+                st = shared.ahead.wait_timeout(st, Duration::from_millis(20)).unwrap_or_else(PoisonError::into_inner).0;
+            };
+            let Some((pts, data)) = sample else {
+                if ahead_trace() {
+                    let idle = !st.ahead.last_req.is_some_and(|t| t.elapsed() < AHEAD_IDLE);
+                    eprintln!(
+                        "ahead-trace {:p} ends at {} stop {} idle {idle} playing {} skipped {:?}",
+                        Arc::as_ptr(&shared),
+                        st.next,
+                        st.ahead.stop,
+                        self.cache.host_playing(),
+                        play_ahead_skips()
+                    );
+                }
+                // give the decoder back where it is: the next request continues it
+                st.decoder = Some(d);
+                st.ahead.running = false;
+                st.ahead.stop = false;
+                st.ahead.queue.clear();
+                if !self.cache.host_playing() {
+                    // back within the ordinary budget once playing is over
+                    self.cache.trim(&mut st);
+                }
+                self.exited = true;
+                drop(st);
+                shared.ahead.notify_all();
+                return;
+            };
+            drop(st);
+            let flush = data.is_empty() && pts == i64::MIN;
+            // on the decode pool, like the requests' decoding (see `isolated`)
+            let out = if flush { isolated(|| Ok(timed(|| d.flush()))) } else { isolated(|| timed(|| d.decode(&data, pts))) };
+            let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match out {
+                Ok(out) => {
+                    if flush {
+                        st.next = usize::MAX;
+                    } else {
+                        st.next += 1;
+                        DECODED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // (into the cache, raw or finished as the requests' own decodes are)
+                    let _ = self.cache.store_output(&mut st, out, i64::MIN);
+                    if flush {
+                        st.ahead.end = false;
+                    }
+                }
+                Err(_) => {
+                    // a decoder in an unknown state is not given back: the next request makes one
+                    st.next = usize::MAX;
+                    st.ahead.running = false;
+                    st.ahead.stop = false;
+                    st.ahead.queue.clear();
+                    shared.pool.decoders.fetch_sub(1, Ordering::Relaxed);
+                    self.exited = true;
+                    drop(st);
+                    shared.ahead.notify_all();
+                    // (off the lock: dropping a decoder can block)
+                    drop(d);
+                    return;
+                }
+            }
+            drop(st);
+            shared.ahead.notify_all();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for AheadWorker {
+    fn drop(&mut self) {
+        // Never started (the decoder is still here), or a panic while decoding (the decoder is
+        // lost): the cache stops waiting for this worker either way.
+        if self.exited {
+            return;
+        }
+        let mut st = self.cache.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !st.ahead.running {
+            return;
+        }
+        match self.decoder.take() {
+            Some(d) => st.decoder = Some(d),
+            None if st.decoder.is_none() => {
+                st.next = usize::MAX;
+                self.cache.shared.pool.decoders.fetch_sub(1, Ordering::Relaxed);
+            }
+            None => {}
+        }
+        st.ahead.running = false;
+        st.ahead.stop = false;
+        st.ahead.queue.clear();
+        drop(st);
+        self.cache.shared.ahead.notify_all();
     }
 }
 
