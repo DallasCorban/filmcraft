@@ -42,7 +42,9 @@ use std::sync::{Arc, RwLock};
 pub use apv::ApvSource;
 pub use audio::AudioFileSource;
 pub use avi::AviSource;
-pub use gop::{FRAME_BUDGET, GopStats, cached_bytes, gop_stats, live_decoders, release_idle, scrub_drains};
+pub use gop::{
+    FRAME_BUDGET, GopStats, cached_bytes, gop_stats, live_decoders, release_idle, scrub_behind_runs, scrub_drains, set_host_playing, set_scrub_behind_budget,
+};
 pub use mkv::MkvSource;
 pub use mp4::Mp4Source;
 pub use mpeg::MpegSource;

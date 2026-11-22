@@ -1183,3 +1183,111 @@ fn random_access_search_is_bounded_when_every_claimed_keyframe_is_not_one() {
     let r = filmcraft_media::cancel::with_cancel(&flag, || random_access_at_or_before(&s, 0, |_| Some(true)));
     assert!(matches!(r, Err(CodecError::Cancelled)));
 }
+
+/// Wait for the read-behind worker to have decoded what is queued.
+fn behind_idle(c: &GopCache) {
+    let t0 = Instant::now();
+    let busy = || {
+        let st = c.shared.state.lock().expect("state");
+        !st.behind.runs.is_empty() || !st.behind.queue.is_empty()
+    };
+    while busy() {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the read-behind run never ended");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn is_cached(c: &GopCache, i: usize) -> bool {
+    c.shared.state.lock().expect("state").frames.contains_key(&(i as i64 * 1000))
+}
+
+#[test]
+fn stepping_back_finds_the_stretch_before_decoded_already() {
+    // groups of 24, like 4K camera footage; a scrub dragged backwards from the middle of one
+    let s = samples(240, 24, 2, false);
+    let mut c = GopCache::new(None);
+    c.read_behind = true;
+    for i in (96..=110).rev() {
+        assert_eq!(index_of(&c.frame(&s, i as i64 * 1000).expect("frame")), i);
+        behind_idle(&c);
+    }
+    // still in the group that starts at 96: the one before is in the cache, whole
+    for i in 72..96 {
+        assert!(is_cached(&c, i), "frame {i} was not decoded behind the scrub");
+    }
+    // ...so going on back through it does not restart the requests' decoder
+    let (resets, decodes) = (s.resets.load(Ordering::Relaxed), s.decodes.load(Ordering::Relaxed));
+    for i in (80..96).rev() {
+        assert_eq!(index_of(&c.frame(&s, i as i64 * 1000).expect("frame")), i);
+    }
+    behind_idle(&c);
+    // (the run for the group before that one may have started: one restart, one group at most)
+    assert!(s.resets.load(Ordering::Relaxed) <= resets + 1);
+    assert!(s.decodes.load(Ordering::Relaxed) <= decodes + 24);
+}
+
+#[test]
+fn stepping_back_fills_the_pictures_a_catch_up_left_out() {
+    // a jump while catching up decodes only the reference (even) pictures on the way
+    let s = samples(240, 24, 0, false);
+    let mut c = GopCache::new(None);
+    c.read_behind = true;
+    for i in [48usize, 46, 44, 42] {
+        assert_eq!(index_of(&c.frame_late(&s, i as i64 * 1000, Some(i as i64 * 1000)).expect("frame")), i);
+        behind_idle(&c);
+    }
+    for i in 24..42 {
+        assert!(is_cached(&c, i), "frame {i} behind the scrub was left out");
+    }
+}
+
+#[test]
+fn forward_requests_start_no_read_behind() {
+    let s = samples(240, 24, 2, false);
+    let mut c = GopCache::new(None);
+    c.read_behind = true;
+    // playback order, slightly shuffled as frame workers deliver it
+    for i in [30usize, 31, 33, 32, 34, 36, 35, 37, 38, 40, 39] {
+        assert_eq!(index_of(&c.frame(&s, i as i64 * 1000).expect("frame")), i);
+    }
+    let st = c.shared.state.lock().expect("state");
+    assert!(st.behind.workers == 0 && st.behind.done.is_none());
+    assert_eq!(s.resets.load(Ordering::Relaxed), 1, "only the first request seeks");
+}
+
+#[test]
+fn a_scrub_stepping_back_may_keep_more_than_the_ordinary_budget_but_not_without_bound() {
+    let s = samples(240, 24, 0, false);
+    let mut c = GopCache::new(None);
+    c.read_behind = true;
+    // a 4K 10-bit 4:2:2 picture
+    let big = 33 << 20;
+    assert_eq!(c.behind_budget(&c.shared.state.lock().expect("state"), big), 0, "nothing extra before a scrub steps back");
+    for i in [56usize, 54, 52, 50] {
+        c.frame(&s, i as i64 * 1000).expect("frame");
+        behind_idle(&c);
+    }
+    let st = c.shared.state.lock().expect("state");
+    assert!(c.behind_budget(&st, big) > c.cache_budget(big));
+    assert!(c.behind_budget(&st, usize::MAX / 2) <= BEHIND_CEILING.load(Ordering::Relaxed));
+}
+
+#[test]
+fn once_a_scrub_back_is_over_its_worker_ends_and_the_cache_is_within_its_budget_again() {
+    // pictures of 8 MB: the ordinary budget holds 48 of them
+    let s = Big(200);
+    let mut c = GopCache::new(None);
+    c.read_behind = true;
+    for i in (150..160).rev() {
+        c.frame(&s, i as i64 * 1000).expect("frame");
+    }
+    behind_idle(&c);
+    let t0 = Instant::now();
+    while c.shared.state.lock().expect("state").behind.workers > 0 {
+        assert!(t0.elapsed() < Duration::from_secs(30), "the read-behind worker never ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let st = c.shared.state.lock().expect("state");
+    assert!(st.bytes <= c.cache_budget(8 << 20));
+    assert!(st.frames.contains_key(&150_000), "the frame last asked for stays");
+}

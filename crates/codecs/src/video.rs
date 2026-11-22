@@ -45,6 +45,10 @@ pub trait VideoDecoder: Send {
     /// shortcuts that only change pictures nothing references, which come out flagged
     /// [`DecodedFrame::draft`]. Decoders without such a mode ignore it.
     fn set_draft(&mut self, _on: bool) {}
+    /// The decoder is about to be fed whole stretches and flushed after each, with nobody waiting
+    /// on the first picture (the cache's read-behind, `GopCache::read_behind`): it may trade
+    /// hold-back for throughput (frame threading). Decoders without such a choice ignore it.
+    fn set_bulk(&mut self, _on: bool) {}
     /// Made with fewer worker threads than a decoder for playback gets, because it was made for
     /// background work ([`filmcraft_media::cancel::with_background`]). A request for a monitor
     /// replaces such a decoder.

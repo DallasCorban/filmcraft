@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 use std::time::Duration;
 
 use web_time::Instant;
@@ -224,9 +224,86 @@ struct State {
     /// out of order).
     prev_i: usize,
     prev_prev_i: usize,
+    /// The read-behind of a scrub dragged backwards (see [`GopCache::read_behind`]).
+    behind: Behind,
+}
+
+/// A cache's read-behind (see [`GopCache::read_behind`]).
+#[derive(Default)]
+struct Behind {
+    /// Worker threads alive: each decodes stretches off the queue on a decoder of its own (so
+    /// the requests' decoder keeps its place), and ends once the scrub back is over.
+    workers: usize,
+    /// Of them, those waiting for a stretch.
+    idle: usize,
+    /// Requests waiting for a picture the worker is to decode.
+    waiting: usize,
+    /// Stretches read and waiting to be decoded, the one nearest the playhead first.
+    queue: std::collections::VecDeque<Stretch>,
+    /// The samples `[start, end)` being decoded now, and whether that is to be given up (the
+    /// scrub has left the stretch).
+    runs: Vec<(usize, usize, bool)>,
+    /// The earliest picture (pts) requests have asked for lately, and when it was asked: the
+    /// playhead of a scrub dragged backwards (see [`State::going_back`]).
+    low: i64,
+    low_at: Option<Instant>,
+    /// The sample the requests of that time started at, the sample of `low`, and how many times
+    /// they have gone further back.
+    top_i: usize,
+    low_i: usize,
+    lows: u32,
+    /// How fast the scrub goes back and how fast the worker decodes (samples a second; 0: not
+    /// measured yet), and whether the scrub is too fast for it (see [`BEHIND_SWEEP`]).
+    speed: f64,
+    rate: f64,
+    sweep: bool,
+    /// Where and when the speed is measured from: an earlier request of the scrub, a quarter
+    /// second to three quarters ago (two requests a few milliseconds apart say little).
+    mark_i: usize,
+    mark_at: Option<Instant>,
+    /// When a request last stepped back: for [`BEHIND_LINGER`] after it the cache keeps the
+    /// stretches behind the playhead whole (see [`GopCache::behind_budget`]).
+    at: Option<Instant>,
+    /// Samples in the stretches last looked at, which size that budget.
+    span: usize,
+    /// The stretch decoded last, when all its samples went in: not read again right after
+    /// (what it left uncached does not fit the budget).
+    done: Option<(usize, usize)>,
+    /// The second decoder cannot do this (intra only, or it gave pictures stamped otherwise
+    /// than its samples, so stretches would never be found complete): no more read-behind.
+    broken: bool,
+}
+
+impl Behind {
+    /// Whether the picture of sample `i`, whose stretch starts at `key`, is being decoded or
+    /// about to be.
+    fn covers(&self, key: usize, i: usize) -> bool {
+        self.runs.iter().any(|&(a, b, stop)| a == key && i < b && !stop) || self.queue.iter().any(|q| q.start == key && i < q.end)
+    }
+}
+
+/// Samples `[start, end)` of a track, read for the read-behind worker: `start` is a sync sample.
+struct Stretch {
+    start: usize,
+    end: usize,
+    /// (pts, data) of each sample.
+    samples: Vec<(i64, Vec<u8>)>,
 }
 
 impl State {
+    /// A scrub is being dragged backwards: a request has asked for an earlier picture than any
+    /// lately (within [`BEHIND_GAP`] of the one before), [`BEHIND_MIN_DROP`] samples or more
+    /// back in all; and the host is not playing ([`set_host_playing`]). The requests in between
+    /// do not matter: a host renders other frames around the playhead meanwhile (it caches the
+    /// ones after it while idle), so a scrub back arrives as 639, 643, 644, 636, 637, 633, and
+    /// frames cached ahead of a playhead at rest as 769, 770, 768. One step back counts (a click
+    /// further back, a frame stepped back): the pictures behind it are decoded once, as the next
+    /// steps back are those.
+    fn going_back(&self) -> bool {
+        let b = &self.behind;
+        b.lows >= 1 && b.top_i.saturating_sub(b.low_i) >= BEHIND_MIN_DROP && b.low_at.is_some_and(|t| t.elapsed() < BEHIND_GAP) && !host_playing()
+    }
+
     /// The last three requests went back (see `prev_i`).
     fn stepping_back(&self) -> bool {
         self.prev_prev_i != usize::MAX && self.last_i < self.prev_i && self.prev_i < self.prev_prev_i
@@ -361,6 +438,9 @@ struct Pool {
 struct Shared {
     state: Mutex<State>,
     pool: Arc<Pool>,
+    /// Told when the read-behind worker has stored pictures, ended a stretch or has stretches
+    /// queued (waited on with `state`).
+    behind: Condvar,
 }
 
 impl Drop for Shared {
@@ -538,6 +618,8 @@ pub struct GopCache {
     /// The container's clean aperture, cut from every frame before the rotation.
     crop: Option<Region>,
     budget: usize,
+    /// Whether a scrub dragged backwards is decoded behind (see [`Self::read_behind`]).
+    read_behind: bool,
 }
 
 /// The cache reserves room for this many small frames: a frame-threaded decoder runs up to ~2x
@@ -572,6 +654,92 @@ fn keep_behind() -> bool {
 fn scrub_drain() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("FILMCRAFT_SCRUB_DRAIN").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")))
+}
+
+/// Read-behind workers started (see [`GopCache::read_behind`]).
+static BEHIND_RUNS: AtomicU64 = AtomicU64::new(0);
+
+/// How many read-behind workers scrubs dragged backwards have started so far.
+pub fn scrub_behind_runs() -> u64 {
+    BEHIND_RUNS.load(Ordering::Relaxed)
+}
+
+/// Whether a scrub dragged backwards is decoded behind (on unless `FILMCRAFT_SCRUB_BEHIND=off`,
+/// for comparisons).
+fn read_behind_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("FILMCRAFT_SCRUB_BEHIND").is_ok_and(|v| matches!(v.trim(), "off" | "0" | "false" | "no")))
+}
+
+/// A scrub stepping back wants this many pictures behind the playhead cached before it gets to
+/// them (about half a second of camera footage).
+const BEHIND_LOOK: usize = 24;
+/// Samples after the wanted one (decode order) that may be shown before it (reordered B pictures).
+const BEHIND_REORDER: usize = 8;
+/// The longest stretch the worker decodes, in samples and in bytes read. A longer group of
+/// pictures is left to the requests, as before.
+const BEHIND_MAX_SAMPLES: usize = 128;
+const BEHIND_MAX_BYTES: usize = 256 << 20;
+/// Stretches behind the playhead read ahead at most (when the budget holds them).
+const BEHIND_DEPTH: usize = 3;
+/// Read-behind workers per cache, each with a decoder. One: a second did not add pictures a
+/// second on 4K camera footage (two FFmpeg decoders took twice as long each; two hardware
+/// sessions gave a fifth more together), and a request waiting for its own stretch waited longer.
+const BEHIND_WORKERS: usize = 1;
+/// Pictures kept beyond the stretches while a scrub steps back (those just ahead of the playhead).
+const BEHIND_MARGIN: usize = 8;
+/// A cache never holds more than this while a scrub steps back, whatever the picture size,
+/// unless the host allows more ([`set_scrub_behind_budget`]): a 48-picture group of 4K 10-bit
+/// 4:2:2 (33 MB a picture) is 1.6 GB, so this default keeps only part of one; larger hosts keep two.
+const BEHIND_CACHE_CEILING: usize = 1536 << 20;
+static BEHIND_CEILING: AtomicUsize = AtomicUsize::new(BEHIND_CACHE_CEILING);
+/// The larger budget and the worker stay this long after the last step back (a scrub going back
+/// and forth over a spot keeps what it decoded).
+const BEHIND_LINGER: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 2000 });
+/// A scrub dragged backwards goes back by at least this many samples in all, each request
+/// further back within [`BEHIND_GAP`] of the one before (see [`State::going_back`]).
+const BEHIND_MIN_DROP: usize = 4;
+const BEHIND_GAP: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 1500 });
+/// The scrub is still going back while a request further back came within this long (a scrub
+/// back asks for one every few hundredths of a second): only then does the worker start on
+/// another stretch, and does the cache keep what is behind the playhead before what is after.
+const BEHIND_FRESH: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 300 });
+/// A request waits for the worker to decode its own stretch when it is at least this many
+/// samples into it (see `frame_late_locked`).
+const BEHIND_COVER_MIN: usize = 12;
+/// A scrub back is too fast for the read-behind when it passes more samples a second than this
+/// share of what the worker decodes (4K 10-bit 4:2:2 at twice real time on a 16-core
+/// processor): whole stretches would arrive after the playhead has left them, so each request
+/// decodes its own picture instead, without the pictures nothing references. The second
+/// number starts it, the first ends it.
+const BEHIND_SWEEP: (f64, f64) = (0.8, 1.0);
+
+/// [`BEHIND_CEILING`], or `FILMCRAFT_SCRUB_BEHIND_MB` when set (for comparisons).
+fn behind_ceiling() -> usize {
+    static FIXED: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let fixed =
+        FIXED.get_or_init(|| std::env::var("FILMCRAFT_SCRUB_BEHIND_MB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|mb| mb.saturating_mul(1 << 20)));
+    fixed.unwrap_or_else(|| BEHIND_CEILING.load(Ordering::Relaxed))
+}
+
+/// The most decoded pictures (bytes) one cache may hold while a scrub steps back through its
+/// clip, and for [`BEHIND_LINGER`] after: the host sets it from the memory the machine has. Never
+/// below the ordinary ceiling of a cache.
+pub fn set_scrub_behind_budget(bytes: usize) {
+    BEHIND_CEILING.store(bytes.max(FRAME_CACHE_CEILING), Ordering::Relaxed);
+}
+
+/// Asks the host whether a preview is playing ([`set_host_playing`]); unset: never.
+static HOST_PLAYING: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Tell the caches how to ask whether the host is playing a preview: no read-behind then (a
+/// loop's jump back, or frames delivered out of order, is not a scrub dragged backwards).
+pub fn set_host_playing(playing: fn() -> bool) {
+    let _ = HOST_PLAYING.set(playing);
+}
+
+fn host_playing() -> bool {
+    HOST_PLAYING.get().is_some_and(|f| f())
 }
 
 /// Threads that run the caches' decoding (see [`isolated`]); `None` where none can be made.
@@ -695,11 +863,14 @@ impl GopCache {
                 last_i: usize::MAX,
                 prev_i: usize::MAX,
                 prev_prev_i: usize::MAX,
+                behind: Behind::default(),
             }),
             pool: pool.clone(),
+            behind: Condvar::new(),
         });
         pool.register(&shared);
-        Self { shared, explicit_color, rotation: 0, crop: None, budget: FRAME_CACHE_CEILING }
+        // (unit tests count decoder restarts and samples fed: theirs ask for it)
+        Self { shared, explicit_color, rotation: 0, crop: None, budget: FRAME_CACHE_CEILING, read_behind: !cfg!(test) && read_behind_on() }
     }
 
     /// Turn every decoded frame clockwise by `quarter_turns` × 90° (the container's display
@@ -779,6 +950,39 @@ impl GopCache {
         self.budget.min(FRAME_CACHE_CEILING).max(reserve)
     }
 
+    /// While a scrub steps back, and for [`BEHIND_LINGER`] after: room for the stretch behind the
+    /// playhead and the one it is in, so each is decoded once and stepped back through from
+    /// memory (0 otherwise). The ordinary budget holds 11 pictures of 4K 10-bit 4:2:2 and keeps a
+    /// window around the request, which drops the pictures a step back asks for next.
+    fn behind_budget(&self, st: &State, frame_bytes: usize) -> usize {
+        if !self.read_behind || !st.behind.at.is_some_and(|t| t.elapsed() < BEHIND_LINGER) {
+            return 0;
+        }
+        // the stretch the playhead is in, and one for each worker to be decoding behind it
+        let frames = (BEHIND_WORKERS + 1) * st.behind.span.clamp(1, BEHIND_MAX_SAMPLES) + BEHIND_MARGIN;
+        frames.saturating_mul(frame_bytes).min(behind_ceiling())
+    }
+
+    /// Back within the ordinary budget once a scrub back is over: the frames farthest from the
+    /// last request go.
+    fn trim(&self, st: &mut State) {
+        let Some(frame_bytes) = st.frames.values().next().map(|f| f.byte_size()) else { return };
+        let budget = self.cache_budget(frame_bytes);
+        let before = st.bytes;
+        while st.bytes > budget && st.frames.len() > 1 {
+            let (Some(&first), Some(&last)) = (st.frames.keys().next(), st.frames.keys().next_back()) else { break };
+            let victim = if st.pin.saturating_sub(first) > last.saturating_sub(st.pin) { first } else { last };
+            if let Some(v) = st.frames.remove(&victim) {
+                st.drafts.remove(&victim);
+                st.raw.remove(&victim);
+                st.bytes = st.bytes.saturating_sub(v.byte_size());
+                EVICTED.fetch_add(1, Ordering::Relaxed);
+                filmcraft_frame::pool::recycle(v);
+            }
+        }
+        self.shared.pool.bytes.fetch_sub(before - st.bytes, Ordering::Relaxed);
+    }
+
     /// Cache a frame [`Self::finish`] has been applied to ([`Self::store`] marks a raw one after).
     /// Returns the stored picture, which the caller keeps even when the cache evicts it again.
     fn store_finished(&self, st: &mut State, pts: i64, f: impl Into<Arc<VideoFrame>>, draft: bool) -> Arc<VideoFrame> {
@@ -790,7 +994,7 @@ impl GopCache {
         } else {
             st.drafts.remove(&pts);
         }
-        let budget = self.cache_budget(f.byte_size());
+        let budget = self.cache_budget(f.byte_size()).max(self.behind_budget(st, f.byte_size()));
         let before = st.bytes;
         st.bytes += f.byte_size();
         st.raw.remove(&pts);
@@ -805,9 +1009,26 @@ impl GopCache {
         // Stepping back (a scrub dragged backwards), the frames behind the request are the next
         // ones asked for: those ahead of it go first, the window is not kept around it.
         let back = st.stepping_back() && keep_behind();
+        // With the read-behind, the playhead of a scrub back is its earliest request, not the
+        // last one (the host renders frames after the playhead meanwhile, and each of those
+        // stored pushed out a picture just decoded behind it): what is after the playhead goes
+        // first, the farthest first, the picture being stored last. Only while the scrub still
+        // goes back: once it turns forward or rests, the frames after the playhead are the ones
+        // asked for (a scrub going back and forth showed a quarter fewer pictures otherwise).
+        let scrub = self.read_behind && st.going_back() && (st.behind.waiting > 0 || st.behind.low_at.is_some_and(|t| t.elapsed() < BEHIND_FRESH));
+        let pivot = if scrub { st.behind.low } else { pivot };
         while st.bytes > budget && st.frames.len() > 1 {
             let (Some(&first), Some(&last)) = (st.frames.keys().next(), st.frames.keys().next_back()) else { break };
-            let mut victim = if (back && last > pivot) || (!back && pivot - first <= last - pivot) { last } else { first };
+            let ahead = if scrub {
+                st.frames.range((std::ops::Bound::Excluded(pivot), std::ops::Bound::Unbounded)).rev().map(|(&k, _)| k).find(|&k| k != pts)
+            } else {
+                None
+            };
+            let mut victim = match ahead {
+                Some(k) => k,
+                None if (back && last > pivot) || (!back && pivot - first <= last - pivot) => last,
+                None => first,
+            };
             if victim == pivot || victim == pts {
                 victim = if victim == first { last } else { first };
                 if victim == pivot || victim == pts {
@@ -881,6 +1102,9 @@ impl GopCache {
     /// exact request for one re-decodes it.
     pub fn frame_late(&self, s: &dyn VideoSamples, target: i64, late_before: Option<i64>) -> crate::Result<Arc<VideoFrame>> {
         let r = self.frame_late_locked(s, target, late_before).map(|t| self.finished(t));
+        if r.is_ok() {
+            self.read_behind(s, target);
+        }
         self.after_request();
         r
     }
@@ -903,6 +1127,9 @@ impl GopCache {
             // shortcut: a clean aperture is still cut and turned on the CPU; rare outside camera files
             if !t.raw || self.crop.is_some() { (self.finished(t), 0) } else { (t.frame, self.rotation) }
         });
+        if r.is_ok() {
+            self.read_behind(s, target);
+        }
         self.after_request();
         r
     }
@@ -929,6 +1156,42 @@ impl GopCache {
         let last = std::mem::replace(&mut st.last_i, i);
         st.prev_prev_i = std::mem::replace(&mut st.prev_i, last);
         let background = filmcraft_media::cancel::background();
+        if !background {
+            let b = &mut st.behind;
+            match b.low_at.map(|t| t.elapsed()).filter(|e| *e < BEHIND_GAP) {
+                None => {
+                    (b.top_i, b.low_i, b.low, b.lows, b.low_at) = (i, i, want_pts, 0, Some(Instant::now()));
+                    (b.speed, b.sweep, b.mark_i, b.mark_at) = (0.0, false, i, Some(Instant::now()));
+                }
+                Some(_) if want_pts < b.low => {
+                    (b.low_i, b.low, b.lows, b.low_at) = (i, want_pts, b.lows + 1, Some(Instant::now()));
+                    if b.lows == 1 {
+                        // (measured from the first step back: the request before it may be one
+                        // of the host's, away from the playhead)
+                        (b.mark_i, b.mark_at) = (i, Some(Instant::now()));
+                    }
+                    let since = b.mark_at.map_or(Duration::ZERO, |t| t.elapsed());
+                    if since >= Duration::from_millis(250) {
+                        b.speed = b.mark_i.saturating_sub(i) as f64 / since.as_secs_f64();
+                        b.sweep = self.read_behind && b.rate > 0.0 && b.speed > b.rate * if b.sweep { BEHIND_SWEEP.0 } else { BEHIND_SWEEP.1 };
+                        if since >= Duration::from_millis(750) {
+                            (b.mark_i, b.mark_at) = (i, Some(Instant::now()));
+                        }
+                    }
+                }
+                Some(_) => {}
+            }
+            if self.read_behind && st.behind.low == want_pts && st.going_back() {
+                st.behind.at = Some(Instant::now());
+                if st.behind.sweep {
+                    // too fast for the worker: what it would decode would not be shown
+                    st.behind.queue.clear();
+                    for r in &mut st.behind.runs {
+                        r.2 = true;
+                    }
+                }
+            }
+        }
         if let Some(frame) = st.cached(want_pts, draft).cloned() {
             HITS.fetch_add(1, Ordering::Relaxed);
             // a monitor asking for a frame of a thumbnail's clip makes its decoder one in use
@@ -936,6 +1199,43 @@ impl GopCache {
             return Ok(Taken { pts: want_pts, frame, raw: st.raw.contains(&want_pts) });
         }
         MISSES.fetch_add(1, Ordering::Relaxed);
+        // A scrub stepping back is served by the read-behind worker: it decodes the picture's
+        // stretch whole on its own decoder (and goes on to the one before), where the requests'
+        // decoder would hold this lock for the stretch and keep only the end of it.
+        // ...unless the scrub is faster than the worker decodes (`BEHIND_SWEEP`): the request then
+        // decodes its own picture, leaving out the pictures before it that nothing references.
+        let sweeping = self.read_behind && !background && st.behind.sweep && st.behind.low == want_pts && st.going_back();
+        let late_before = if sweeping { Some(want_pts) } else { late_before };
+        if self.read_behind && !background && !sweeping && !st.intra && !st.behind.broken && st.behind.low == want_pts && st.going_back() {
+            let key = decode_start(s, i);
+            // (a picture near its sync sample is sooner decoded here: the worker's decoder
+            // gives its first picture only after a dozen samples; its stretch is filled in after)
+            if want_pts >= s.pts(key) && (i - key >= BEHIND_COVER_MIN || st.behind.covers(key, i)) {
+                if !st.behind.covers(key, i) {
+                    drop(st);
+                    self.top_up(s, i, true);
+                    st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                }
+                st.behind.waiting += 1;
+                let got = loop {
+                    if let Some(frame) = st.cached(want_pts, draft).cloned() {
+                        break Some(Ok(Taken { pts: want_pts, frame, raw: st.raw.contains(&want_pts) }));
+                    }
+                    if !st.behind.covers(key, i) {
+                        break None;
+                    }
+                    if filmcraft_media::cancel::cancelled() {
+                        break Some(Err(CodecError::Cancelled));
+                    }
+                    st = self.shared.behind.wait_timeout(st, Duration::from_millis(5)).unwrap_or_else(PoisonError::into_inner).0;
+                };
+                st.behind.waiting = st.behind.waiting.saturating_sub(1);
+                if let Some(got) = got {
+                    st.background &= background || got.is_err();
+                    return got;
+                }
+            }
+        }
         if !background {
             st.background = false;
         } else if st.decoder.is_none() {
@@ -998,7 +1298,7 @@ impl GopCache {
         // out (16 on Media Foundation, about 80 ms of every seek at 4K). Not for a jump or a
         // forward scrub: a drained run cannot go on, and Play or the next forward frame would
         // restart it from its sync sample (Play right after a click waited 0.6 s instead of 0.33).
-        let drain_at = (!continuing && st.stepping_back() && scrub_drain()).then_some(i);
+        let drain_at = (!continuing && (st.stepping_back() || (st.behind.sweep && st.behind.low == want_pts)) && scrub_drain()).then_some(i);
         let Some(decoder) = st.decoder.as_mut() else {
             return Err(CodecError::Decode("no video decoder".into()));
         };
@@ -1052,6 +1352,188 @@ impl GopCache {
             (None, Some(m)) => Ok(m),
             (None, None) => Err(CodecError::Decode("frame not produced".into())),
         }
+    }
+
+    /// Another handle on this cache, for the read-behind worker's thread.
+    fn handle(&self) -> GopCache {
+        GopCache {
+            shared: self.shared.clone(),
+            explicit_color: self.explicit_color,
+            rotation: self.rotation,
+            crop: self.crop,
+            budget: self.budget,
+            read_behind: self.read_behind,
+        }
+    }
+
+    /// Read-behind (Pro Editor layer): while requests step back (a scrub dragged backwards), a
+    /// worker thread with a second decoder decodes the stretches behind the playhead, so the
+    /// steps back find their pictures cached.
+    ///
+    /// A picture can only be decoded forward from its sync sample, so stepping back through a
+    /// stretch re-decoded it from its start for step after step, and entering the stretch before
+    /// restarted the decoder there, with the scrub waiting each time (2 to 6 pictures a second on
+    /// 4K camera footage, against 20 to 50 dragging forward). This is what players do to play in
+    /// reverse: decode a whole stretch forward, show it backwards from memory, and decode the one
+    /// before in the meantime. What is wanted, nearest the playhead first ([`Self::behind_plan`]):
+    ///
+    /// - the request's own stretch, from its sync sample up to the request, when pictures shown
+    ///   within [`BEHIND_LOOK`] before the request are not cached;
+    /// - the stretches before it, whole, as far back as the budget holds them
+    ///   ([`Self::behind_budget`]), and the nearest of them anyway once the request is within
+    ///   [`BEHIND_LOOK`] of its sync sample.
+    ///
+    /// The samples are read here (the sample table is the caller's, borrowed) and queued; the
+    /// worker owns all it needs. It never holds the cache's lock while decoding, only to store
+    /// pictures, so requests are served from the cache meanwhile, and a request that misses
+    /// waits for the worker rather than restart the requests' decoder (`frame_late_locked`). A
+    /// stretch longer than [`BEHIND_MAX_SAMPLES`] is left to the requests, as before.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read_behind(&self, s: &dyn VideoSamples, target: i64) {
+        // (a nested request runs on the thread that holds the lock: see `frame`)
+        if !self.read_behind || filmcraft_media::cancel::background() || DecodingGuard::active(self as *const Self as usize) {
+            return;
+        }
+        let n = s.count();
+        if let Some(i) = s.sample_at(target.max(0)).or_else(|| (n > 0).then(|| n - 1)) {
+            self.top_up(s, i, false);
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn read_behind(&self, _s: &dyn VideoSamples, _target: i64) {}
+
+    #[cfg(target_arch = "wasm32")]
+    fn top_up(&self, _s: &dyn VideoSamples, _i: usize, _cover: bool) {}
+
+    /// Queue the stretches a request stepping back at sample `i` wants decoded behind it, drop
+    /// those the scrub has left, and start the worker (see [`Self::read_behind`]). `cover`: the
+    /// request is waiting for its own picture, which the worker is to decode first. Called
+    /// without the cache's lock.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn top_up(&self, s: &dyn VideoSamples, i: usize, cover: bool) {
+        let mut st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // (only the playhead's own requests: see `going_back`)
+        if st.intra || st.behind.broken || st.behind.sweep || st.behind.low != s.pts(i) || !st.going_back() {
+            return;
+        }
+        let wanted = self.behind_plan(&mut st, s, i, cover);
+        // (a stretch that starts at the same sample and reaches as far serves as well)
+        let serves = |a: usize, b: usize| wanted.iter().any(|&(wa, wb)| wa == a && wb <= b);
+        st.behind.queue.retain(|q| serves(q.start, q.end));
+        for r in &mut st.behind.runs {
+            r.2 |= !serves(r.0, r.1);
+        }
+        let have = |st: &State, a: usize, b: usize| {
+            st.behind.runs.iter().any(|&(ra, rb, stop)| ra == a && rb >= b && !stop)
+                || st.behind.queue.iter().any(|q| q.start == a && q.end >= b)
+                || st.behind.done == Some((a, b))
+        };
+        let missing: Vec<(usize, usize)> = wanted.iter().copied().filter(|&(a, b)| !have(&st, a, b)).collect();
+        if missing.is_empty() {
+            return;
+        }
+        drop(st);
+        // off the lock: read the samples
+        let mut read = Vec::new();
+        let mut bytes = 0usize;
+        'stretches: for &(start, end) in &missing {
+            let mut samples = Vec::with_capacity(end - start);
+            for k in start..end {
+                if s.sample_size(k).is_some_and(|z| z > (BEHIND_MAX_BYTES - bytes.min(BEHIND_MAX_BYTES)) as u64) {
+                    break 'stretches;
+                }
+                let Ok(data) = s.read(k) else { break 'stretches };
+                bytes = bytes.saturating_add(data.len());
+                if bytes > BEHIND_MAX_BYTES {
+                    break 'stretches;
+                }
+                samples.push((s.pts(k), data));
+            }
+            read.push(Stretch { start, end, samples });
+        }
+        let mut st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for q in read {
+            if !have(&st, q.start, q.end) {
+                st.behind.queue.retain(|o| o.start != q.start);
+                st.behind.queue.push_back(q);
+            }
+        }
+        st.behind.queue.make_contiguous().sort_by(|a, b| b.start.cmp(&a.start));
+        // (workers waiting for more)
+        self.shared.behind.notify_all();
+        // A worker for each stretch no waiting worker will take, each with a decoder made here
+        // (the sample table makes them), off the lock.
+        while st.behind.queue.len() > st.behind.idle && st.behind.workers < BEHIND_WORKERS {
+            st.behind.workers += 1;
+            st.behind.idle += 1;
+            drop(st);
+            // (dropped without having worked, it gives its place back and, the last one, empties the queue)
+            let worker = BehindWorker { cache: self.handle(), decoder: s.make_decoder().ok(), run: None, exited: false };
+            if worker.decoder.is_none() {
+                return;
+            }
+            BEHIND_RUNS.fetch_add(1, Ordering::Relaxed);
+            // A thread of its own, never the decode pool's: a pool thread waiting inside another
+            // request's decoding could pick the work up and block on this cache's lock, which
+            // that request's thread holds while it waits for that very decoding (see `isolated`).
+            // (Not started: the closure is dropped, and the worker with it.)
+            if std::thread::Builder::new().name("decode-behind".into()).spawn(move || worker.work()).is_err() {
+                return;
+            }
+            st = self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// The stretches `[start, end)` a request stepping back at sample `i` wants decoded behind
+    /// it, nearest first (see [`Self::read_behind`]). Notes their size for the budget.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn behind_plan(&self, st: &mut State, s: &dyn VideoSamples, i: usize, cover: bool) -> Vec<(usize, usize)> {
+        let n = s.count();
+        let want_pts = s.pts(i);
+        let key = decode_start(s, i);
+        let before = (key > 0).then(|| decode_start(s, key - 1));
+        st.behind.span = (i - key + 1).max(before.map_or(0, |b| key - b)).min(BEHIND_MAX_SAMPLES);
+        let frame_bytes = st.frames.values().next().map_or(0, |f| f.byte_size()).max(1);
+        let room = self.cache_budget(frame_bytes).max(self.behind_budget(st, frame_bytes)) / frame_bytes;
+        // no further behind than half of what the cache will hold: the rest would be evicted
+        // again and looked for again
+        let look = BEHIND_LOOK.min(room / 2).max(1);
+        let cached = |k: usize| st.cached(s.pts(k), false).is_some();
+        let mut wanted = Vec::new();
+        // the request's own stretch: its pictures shown before the request (and the request's)
+        let (mut end, mut hole) = (cover.then_some(i + 1), cover);
+        for k in key.max(i.saturating_sub(look))..(i + 1 + BEHIND_REORDER).min(n) {
+            if s.pts(k) < want_pts && s.pts(k) >= s.pts(key) && (k <= i || decode_start(s, k) == key) {
+                end = Some(end.map_or(k + 1, |e: usize| e.max(k + 1)));
+                hole |= !cached(k);
+            }
+        }
+        if let Some(e) = end.filter(|e| hole && e - key <= BEHIND_MAX_SAMPLES) {
+            wanted.push((key, e));
+        }
+        // the stretches before it, while they fit; the nearest also when the request is about
+        // to step into it
+        let mut b = key;
+        for depth in 0..BEHIND_DEPTH {
+            if b == 0 {
+                break;
+            }
+            let a = decode_start(s, b - 1);
+            if a >= b || !(2..=BEHIND_MAX_SAMPLES).contains(&(b - a)) || !(i + 1 - a <= room || (depth == 0 && i - key < look)) {
+                break;
+            }
+            // With the leading pictures of the group after it (an open group: stored after its
+            // sync sample `b`, shown before it and predicted from this stretch), which take the
+            // sync sample too.
+            let leads = (b + 1..(b + 1 + BEHIND_REORDER).min(n)).take_while(|&k| s.pts(k) < s.pts(b)).count();
+            let end = if leads > 0 { b + 1 + leads } else { b };
+            if (a.max(end.saturating_sub(look))..end).any(|k| s.pts(k) >= s.pts(a) && !cached(k)) {
+                wanted.push((a, end));
+            }
+            b = a;
+        }
+        wanted
     }
 
     /// A nested request (see [`Self::frame`]): decode from the sync sample with a fresh decoder,
@@ -1147,6 +1629,179 @@ impl GopCache {
             (None, Some(m)) => Ok(m),
             (None, None) => Err(CodecError::Decode("frame not produced".into())),
         }
+    }
+}
+
+/// A read-behind worker (see [`GopCache::read_behind`]): decodes queued stretches on a decoder of
+/// its own, one after the other, and ends once the scrub back is over.
+#[cfg(not(target_arch = "wasm32"))]
+struct BehindWorker {
+    cache: GopCache,
+    decoder: Option<Box<dyn VideoDecoder>>,
+    /// The stretch it is decoding.
+    run: Option<(usize, usize)>,
+    /// Ended in order: the cache no longer counts it.
+    exited: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl BehindWorker {
+    fn work(mut self) {
+        let Some(mut d) = self.decoder.take() else { return };
+        if d.intra_only() {
+            // (every picture decodes alone: the requests do that in parallel already)
+            self.cache.shared.state.lock().unwrap_or_else(PoisonError::into_inner).behind.broken = true;
+            return;
+        }
+        // whole stretches with nobody waiting on the first picture: throughput over hold-back
+        d.set_bulk(true);
+        d.set_draft(false);
+        let mut warm = false;
+        loop {
+            let mut st = self.cache.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let stretch = loop {
+                // The scrub has stopped going back, or turned (no request further back for a
+                // while, none waiting): what is queued is not decoded, it would only take the
+                // decoder's time from the frames asked for now.
+                if st.behind.waiting == 0 && !st.behind.low_at.is_some_and(|t| t.elapsed() < BEHIND_FRESH) {
+                    st.behind.queue.clear();
+                }
+                if let Some(q) = st.behind.queue.pop_front() {
+                    st.behind.idle = st.behind.idle.saturating_sub(1);
+                    st.behind.runs.push((q.start, q.end, false));
+                    self.run = Some((q.start, q.end));
+                    break q;
+                }
+                if !st.behind.at.is_some_and(|t| t.elapsed() < BEHIND_LINGER) {
+                    // The scrub back is over: this decoder goes, and with the last worker the
+                    // cache goes back within its ordinary budget. Under the lock stretches are
+                    // queued under, so none is left without a worker.
+                    st.behind.idle = st.behind.idle.saturating_sub(1);
+                    st.behind.workers = st.behind.workers.saturating_sub(1);
+                    self.exited = true;
+                    if st.behind.workers == 0 {
+                        st.behind.at = None;
+                        self.cache.trim(&mut st);
+                    }
+                    drop(st);
+                    // (off the lock: dropping a decoder can block)
+                    drop(d);
+                    return;
+                }
+                // (told when stretches are queued)
+                st = self.cache.shared.behind.wait_timeout(st, Duration::from_millis(50)).unwrap_or_else(PoisonError::into_inner).0;
+            };
+            drop(st);
+            let healthy = self.decode(d.as_mut(), &stretch, warm);
+            warm = true;
+            self.run = None;
+            if !healthy {
+                // the decoder failed: this worker goes (see `drop`)
+                self.run = Some((usize::MAX, usize::MAX));
+                return;
+            }
+            self.cache.shared.state.lock().unwrap_or_else(PoisonError::into_inner).behind.idle += 1;
+        }
+    }
+
+    /// Decode one stretch into the cache. False when the decoder failed.
+    fn decode(&self, d: &mut dyn VideoDecoder, q: &Stretch, warm: bool) -> bool {
+        let shared = &self.cache.shared;
+        let t_run = Instant::now();
+        let first_pts = q.samples.first().map_or(i64::MIN, |(pts, _)| *pts);
+        let mut out_pts = std::collections::BTreeSet::new();
+        let mut pending = Vec::new();
+        let (mut healthy, mut fed) = (true, 0);
+        // (a sync flag the codec cannot start from: left to the requests, which search back)
+        let startable = q.samples.first().is_some_and(|(_, data)| d.is_random_access(data) != Some(false));
+        if startable {
+            d.reset();
+            for (pts, data) in &q.samples {
+                // on the decode pool, like the requests' decoding: a decoder's own rayon work
+                // must not run where render jobs wait for this cache
+                match isolated(|| timed(|| d.decode(data, *pts))) {
+                    Ok(out) => {
+                        DECODED.fetch_add(1, Ordering::Relaxed);
+                        fed += 1;
+                        count_frames(&out);
+                        pending.extend(out);
+                    }
+                    Err(_) => {
+                        healthy = false;
+                        break;
+                    }
+                }
+                // Stored as they come, unless a request holds the lock (it is decoding, for as
+                // long as its stretch takes): then they wait here and the decoder carries on.
+                if let Some(mut st) = try_state(shared) {
+                    let stop = st.behind.runs.iter().any(|&(a, b, stop)| (a, b) == (q.start, q.end) && stop);
+                    self.keep(&mut st, &mut pending, first_pts, &mut out_pts);
+                    drop(st);
+                    shared.behind.notify_all();
+                    if stop {
+                        break;
+                    }
+                }
+            }
+            if healthy {
+                // (also when stopped: the decoder is left empty for the next stretch)
+                let out = isolated(|| Ok(timed(|| d.flush()))).unwrap_or_default();
+                count_frames(&out);
+                pending.extend(out);
+            }
+        }
+        let mut st = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.keep(&mut st, &mut pending, first_pts, &mut out_pts);
+        // (whole stretches only, and not a decoder's first, which includes its start)
+        if healthy && warm && fed == q.samples.len() && fed >= 2 * BEHIND_COVER_MIN {
+            let rate = fed as f64 / t_run.elapsed().as_secs_f64().max(1e-3);
+            st.behind.rate = if st.behind.rate > 0.0 { (st.behind.rate + rate) / 2.0 } else { rate };
+        }
+        if fed == q.samples.len() || !startable {
+            st.behind.done = Some((q.start, q.end));
+            // (pictures stamped otherwise than their samples: stretches would never look complete)
+            st.behind.broken |= startable && q.samples.iter().any(|(pts, _)| *pts >= first_pts && !out_pts.contains(pts));
+        }
+        st.behind.runs.retain(|&(a, b, _)| (a, b) != (q.start, q.end));
+        drop(st);
+        shared.behind.notify_all();
+        healthy
+    }
+
+    /// Cache the pictures decoded so far.
+    fn keep(&self, st: &mut State, pending: &mut Vec<crate::video::DecodedFrame>, first_pts: i64, out_pts: &mut std::collections::BTreeSet<i64>) {
+        for p in pending.drain(..) {
+            out_pts.insert(p.pts);
+            // Not the leading pictures of an open group (shown before the first sample's picture
+            // and decoded here without the pictures they are predicted from), and not over a
+            // picture a request decoded meanwhile (requests may hold it).
+            if p.pts < first_pts || st.cached(p.pts, false).is_some() {
+                filmcraft_frame::pool::recycle(Arc::new(p.frame));
+                continue;
+            }
+            self.cache.store(st, p.pts, p.frame, p.draft);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for BehindWorker {
+    fn drop(&mut self) {
+        if self.exited {
+            return;
+        }
+        // never started, a decoder that failed, or a panic: the cache stops counting it, and
+        // with no worker left the requests waiting on the queue go on by themselves
+        let mut st = self.cache.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+        st.behind.workers = st.behind.workers.saturating_sub(1);
+        match self.run {
+            Some(run) => st.behind.runs.retain(|&(a, b, _)| (a, b) != run),
+            None => st.behind.idle = st.behind.idle.saturating_sub(1),
+        }
+        let queue = if st.behind.workers == 0 { std::mem::take(&mut st.behind.queue) } else { Default::default() };
+        drop(st);
+        self.cache.shared.behind.notify_all();
+        drop(queue);
     }
 }
 
