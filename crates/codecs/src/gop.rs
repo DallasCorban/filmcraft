@@ -916,7 +916,8 @@ pub fn set_host_playing(playing: fn() -> bool) {
     let _ = HOST_PLAYING.set(playing);
 }
 
-fn host_playing() -> bool {
+/// Whether the host says it is playing a preview ([`set_host_playing`]; false when it never said).
+pub fn host_playing() -> bool {
     HOST_PLAYING.get().is_some_and(|f| f())
 }
 
@@ -1779,6 +1780,18 @@ impl GopCache {
         let near = st.next <= key && key - st.next <= CONTINUE_THROUGH;
         let continuing = running && (st.next > key || near) && (i >= st.next || (st.start <= i && want_pts > st.out_max));
         if !continuing {
+            if ahead_trace() {
+                let at = |p: i64| (0..n).filter(|&k| s.pts(k) < p).count();
+                eprintln!(
+                    "seek-trace {self:p} want {i} (key {key}): decoder at {} from {}, shown to {}, {} kept {}..{}",
+                    st.next as i64,
+                    st.start as i64,
+                    at(st.out_max),
+                    st.frames.len(),
+                    st.frames.keys().next().map_or(0, |&p| at(p)),
+                    st.frames.keys().next_back().map_or(0, |&p| at(p)),
+                );
+            }
             SEEKS.fetch_add(1, Ordering::Relaxed);
             key = random_access_at_or_before(s, key, |data| st.decoder.as_ref().and_then(|d| d.is_random_access(data)))?;
             if let Some(d) = st.decoder.as_mut() {
