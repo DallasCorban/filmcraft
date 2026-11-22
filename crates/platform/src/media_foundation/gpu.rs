@@ -79,7 +79,9 @@ pub struct Gpu {
     lost: AtomicBool,
     /// Serialises our use of the immediate context (the device is also multithread protected,
     /// which covers the decoder MFTs' own use of it).
-    gate: Mutex<()>,
+    pub(super) gate: Mutex<()>,
+    /// What keeping decoded pictures on the card needs (`super::surface`).
+    pub(super) store: super::surface::Store,
 }
 
 // SAFETY: the device and its immediate context are used from several threads on purpose: the
@@ -132,12 +134,21 @@ impl Gpu {
         let video: ID3D11VideoDevice = device.cast().map_err(|e| format!("the device has no video decoding: {e}"))?;
         let manager = api.create_device_manager(&device)?;
         let name = adapter_name(&device).unwrap_or_else(|| "an unknown adapter".into());
-        Ok(Gpu { device, context, video, manager, name, lost: AtomicBool::new(false), gate: Mutex::new(()) })
+        Ok(Gpu { device, context, video, manager, name, lost: AtomicBool::new(false), gate: Mutex::new(()), store: Default::default() })
     }
 
     fn usable(&self) -> bool {
         // SAFETY: a plain COM call on a live interface.
         !self.lost.load(Ordering::Relaxed) && unsafe { self.device.GetDeviceRemovedReason() }.is_ok()
+    }
+
+    pub(super) fn device(&self) -> &ID3D11Device {
+        &self.device
+    }
+
+    /// The immediate context: only behind `gate`.
+    pub(super) fn context(&self) -> &ID3D11DeviceContext {
+        &self.context
     }
 
     /// The adapter's description (for logs).
@@ -187,6 +198,30 @@ impl Gpu {
     }
 }
 
+/// The texture, its slice and its description behind a decoder's output sample.
+pub(super) fn sample_texture(sample: &IMFSample, format: SurfaceFormat) -> Result<(ID3D11Texture2D, u32, D3D11_TEXTURE2D_DESC), String> {
+    // SAFETY: plain COM calls on live interfaces; `GetResource` writes one interface pointer
+    // (a new reference) into `tex`, which `Option<ID3D11Texture2D>` owns and releases.
+    let (tex, index) = unsafe {
+        let buffer = sample.GetBufferByIndex(0).map_err(|e| format!("decoder output has no buffer: {e}"))?;
+        let dxgi: IMFDXGIBuffer = buffer.cast().map_err(|_| "decoder output is in system memory: the decoder is not using the GPU".to_string())?;
+        let mut tex: Option<ID3D11Texture2D> = None;
+        dxgi.GetResource(&ID3D11Texture2D::IID, &mut tex as *mut Option<ID3D11Texture2D> as *mut *mut c_void)
+            .map_err(|e| format!("decoder output is not a 2D texture: {e}"))?;
+        (tex.ok_or("decoder output has no texture")?, dxgi.GetSubresourceIndex().map_err(|e| format!("no subresource index: {e}"))?)
+    };
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    // SAFETY: a plain COM call writing a descriptor struct.
+    unsafe { tex.GetDesc(&mut desc) };
+    if desc.Format != format.dxgi() {
+        return Err(format!("decoded surface has DXGI format {} instead of {format:?}", desc.Format.0));
+    }
+    if desc.Width == 0 || desc.Height == 0 || desc.Width > 16384 || desc.Height > 16384 {
+        return Err(format!("decoded surface is {}x{}", desc.Width, desc.Height));
+    }
+    Ok((tex, index, desc))
+}
+
 fn adapter_name(device: &ID3D11Device) -> Option<String> {
     let dxgi: IDXGIDevice = device.cast().ok()?;
     // SAFETY: plain COM calls on live interfaces; the description is a plain struct filled by DXGI.
@@ -220,25 +255,7 @@ impl Readback {
     }
 
     fn read_inner<R>(&mut self, gpu: &Gpu, sample: &IMFSample, format: SurfaceFormat, f: impl FnOnce(&Biplanar) -> Result<R, String>) -> Result<R, String> {
-        // SAFETY: plain COM calls on live interfaces; `GetResource` writes one interface pointer
-        // (a new reference) into `tex`, which `Option<ID3D11Texture2D>` owns and releases.
-        let (tex, index) = unsafe {
-            let buffer = sample.GetBufferByIndex(0).map_err(|e| format!("decoder output has no buffer: {e}"))?;
-            let dxgi: IMFDXGIBuffer = buffer.cast().map_err(|_| "decoder output is in system memory: the decoder is not using the GPU".to_string())?;
-            let mut tex: Option<ID3D11Texture2D> = None;
-            dxgi.GetResource(&ID3D11Texture2D::IID, &mut tex as *mut Option<ID3D11Texture2D> as *mut *mut c_void)
-                .map_err(|e| format!("decoder output is not a 2D texture: {e}"))?;
-            (tex.ok_or("decoder output has no texture")?, dxgi.GetSubresourceIndex().map_err(|e| format!("no subresource index: {e}"))?)
-        };
-        let mut desc = D3D11_TEXTURE2D_DESC::default();
-        // SAFETY: a plain COM call writing a descriptor struct.
-        unsafe { tex.GetDesc(&mut desc) };
-        if desc.Format != format.dxgi() {
-            return Err(format!("decoded surface has DXGI format {} instead of {format:?}", desc.Format.0));
-        }
-        if desc.Width == 0 || desc.Height == 0 || desc.Width > 16384 || desc.Height > 16384 {
-            return Err(format!("decoded surface is {}x{}", desc.Width, desc.Height));
-        }
+        let (tex, index, desc) = sample_texture(sample, format)?;
         let staging = self.staging_for(gpu, &desc)?;
         let _gate = gpu.gate.lock().unwrap_or_else(PoisonError::into_inner);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();

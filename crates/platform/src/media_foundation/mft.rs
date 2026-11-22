@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING,
+    IMFActivate, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_NO_MORE_TYPES, MF_E_NOTACCEPTING, MF_LOW_LATENCY,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
     MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC, MF_VERSION, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_FRIENDLY_NAME_Attribute, MFT_MESSAGE_COMMAND_DRAIN,
@@ -225,7 +225,7 @@ impl Mft {
     /// Create the decoder for `codec` with output in `format`, for pictures of `size`, decoding
     /// on the device of `gpu`. Errors (and so the stream is declined) when no Direct3D-aware
     /// synchronous decoder MFT takes the stream.
-    pub fn new(api: &MfApi, gpu: &Gpu, spec: &Spec) -> Result<Mft, String> {
+    pub fn new(api: &MfApi, gpu: &Gpu, spec: &Spec, prompt: bool) -> Result<Mft, String> {
         ensure_com()?;
         let candidates = api.decoders(spec.subtype)?;
         if candidates.is_empty() {
@@ -233,7 +233,7 @@ impl Mft {
         }
         let mut reasons = Vec::new();
         for a in candidates {
-            match Self::configure(api, gpu, &a, spec) {
+            match Self::configure(api, gpu, &a, spec, prompt) {
                 Ok(m) => return Ok(m),
                 Err(e) => reasons.push(e),
             }
@@ -241,7 +241,7 @@ impl Mft {
         Err(reasons.join("; "))
     }
 
-    fn configure(api: &MfApi, gpu: &Gpu, activate: &IMFActivate, spec: &Spec) -> Result<Mft, String> {
+    fn configure(api: &MfApi, gpu: &Gpu, activate: &IMFActivate, spec: &Spec, prompt: bool) -> Result<Mft, String> {
         let (size, format) = (spec.size, spec.format);
         let name = friendly_name(activate).unwrap_or_else(|| "a decoder MFT".into());
         // SAFETY: plain COM calls on live interfaces.
@@ -255,6 +255,13 @@ impl Mft {
             }
             if attrs.GetUINT32(&MF_SA_D3D11_AWARE).unwrap_or(0) == 0 {
                 return Err(format!("{name}: does not decode on Direct3D 11"));
+            }
+            if prompt && low_latency() {
+                // Pro Editor layer: a picture comes out as soon as display order allows. Without this
+                // Microsoft's H.264 decoder holds up to 18 back, all decoded again at every seek
+                // and every clip's start. The attribute's GUID is CODECAPI_AVLowLatencyMode's; a
+                // decoder that does not know it ignores it.
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
             }
             transform
                 .ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, gpu.manager_param())
@@ -411,6 +418,11 @@ pub fn describe(api: &MfApi, subtype: GUID) -> Vec<String> {
             format!("{name} (async {asynchronous}, Direct3D 11 aware {d3d11})")
         })
         .collect()
+}
+
+/// `FILMCRAFT_MF_LOW_LATENCY=off` leaves the decoder's own delay, for comparisons.
+fn low_latency() -> bool {
+    !std::env::var("FILMCRAFT_MF_LOW_LATENCY").is_ok_and(|v| matches!(v.trim(), "off" | "0"))
 }
 
 fn friendly_name(a: &IMFActivate) -> Option<String> {

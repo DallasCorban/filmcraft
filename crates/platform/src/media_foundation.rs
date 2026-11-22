@@ -31,6 +31,8 @@ mod gpu;
 #[allow(unsafe_code)]
 mod mft;
 mod stream;
+#[allow(unsafe_code)]
+pub mod surface;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -108,6 +110,35 @@ pub struct Timings {
     pub convert: Duration,
 }
 
+/// Whether decoded pictures of `format` are to stay on the card ([`surface`]): while the host plays
+/// a preview. Everything else a host decodes for (exports, frames cached while paused, a dragged
+/// playhead) mostly wants the bytes, one picture at a time and not in order; there a decoder that
+/// holds pictures back keeps the card busy between requests, where this one would be waited for
+/// (an export took 9 % longer).
+fn wants_card(format: SurfaceFormat) -> bool {
+    surface::on() && format == SurfaceFormat::Nv12 && filmcraft_codecs::host_playing()
+}
+
+/// `FILMCRAFT_ROUTE_SWAP=keyframe`: a running decoder changes route only at its next keyframe,
+/// with a new MFT (as first built, for comparisons). Otherwise each picture takes the route the
+/// host wants as it comes out, and the MFT's hold-back changes only where a run restarts anyway.
+fn swap_at_keyframe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FILMCRAFT_ROUTE_SWAP").is_ok_and(|v| v.trim() == "keyframe"))
+}
+
+/// `FILMCRAFT_AHEAD_TRACE=1`: also print when a decoder changes route or makes a new MFT, and
+/// what new shared pictures cost (`route-trace` lines, on [`clock`]).
+fn route_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FILMCRAFT_AHEAD_TRACE").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Seconds within the hour, the clock the host's own trace lines use.
+fn clock() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64() % 3600.0)
+}
+
 /// The Media Foundation decoder for one `avcC` / `hvcC` stream.
 pub struct MfDecoder {
     stream: Stream,
@@ -120,6 +151,12 @@ pub struct MfDecoder {
     /// `None` only after a failed reset: made again on the next sample.
     mft: Option<Mft>,
     readback: Readback,
+    /// The MFT was made for pictures kept on the card (see [`surface`]), so asked to hold none
+    /// back: reading each one back the moment it is decoded would leave the card waiting
+    /// between pictures (50 to 67 a second instead of 105 to 119 at 4K), keeping them does not.
+    /// It is made again only where a run restarts ([`VideoDecoder::reset`]); which route each
+    /// picture takes follows the host as it comes out ([`MfDecoder::collect`]).
+    on_card: bool,
     /// Presentation times of submitted access units whose picture has not come out yet.
     in_flight: Vec<i64>,
     /// The next sample must carry the parameter sets (first of a run, after a reset or flush).
@@ -151,7 +188,8 @@ impl MfDecoder {
         let gpu = Gpu::shared(api)?;
         gpu.supports(plan.profile, plan.format, plan.size)?;
         let format = plan.format;
-        let mft = Mft::new(api, &gpu, &stream.spec(format))?;
+        let on_card = wants_card(format);
+        let mft = Mft::new(api, &gpu, &stream.spec(format), on_card)?;
         log::info!("hardware decoding: {} on {}", mft.name(), gpu.name());
         let geometry = stream.first_geometry(format);
         Ok(Self {
@@ -164,6 +202,7 @@ impl MfDecoder {
             gpu,
             mft: Some(mft),
             readback: Readback::default(),
+            on_card,
             in_flight: Vec::new(),
             need_headers: true,
             skip_rasl: false,
@@ -226,6 +265,20 @@ impl MfDecoder {
                         self.check_size()?;
                     }
                     let geometry = self.geometry;
+                    // Pro Editor layer: a picture the host's own device can read stays on the card
+                    // (each picture as the host wants it now: playing started or stopped does not
+                    // wait for another decoder, D-2026-12-28-route-per-picture)
+                    if if swap_at_keyframe() { self.on_card } else { wants_card(self.format) } {
+                        let t0 = Instant::now();
+                        let kept = surface::keep(&self.gpu, &sample, self.format, &geometry)?;
+                        self.timings.readback += t0.elapsed();
+                        if let Some(frame) = kept {
+                            self.timings.frames += 1;
+                            let pts = self.take_pts(t);
+                            out.push(DecodedFrame { pts, frame, draft: false });
+                            continue;
+                        }
+                    }
                     let (t0, mut convert) = (Instant::now(), Duration::ZERO);
                     let frame = self.readback.read(&self.gpu, &sample, self.format, |b| {
                         let c0 = Instant::now();
@@ -242,6 +295,17 @@ impl MfDecoder {
             }
         }
         Err("the decoder keeps producing output".into())
+    }
+
+    /// Go over to keeping pictures on the card or to reading them back, as the host now wants
+    /// ([`wants_card`]): with another MFT, told accordingly whether to hold pictures back. Only
+    /// where a run starts, nothing in flight.
+    fn follow_host(&mut self) {
+        let on_card = wants_card(self.format);
+        if on_card != self.on_card {
+            self.on_card = on_card;
+            self.mft = None;
+        }
     }
 
     fn feed(&mut self, annex_b: &[u8], pts: i64) -> std::result::Result<Vec<DecodedFrame>, String> {
@@ -298,13 +362,36 @@ impl VideoDecoder for MfDecoder {
             }
         }
         self.first = false;
+        // (`FILMCRAFT_ROUTE_SWAP=keyframe` only: playing started or stopped since this run did, so
+        // change over to another MFT at a picture that needs none before it)
+        let mut due = Vec::new();
+        if swap_at_keyframe() && self.on_card != wants_card(self.format) && self.mft.is_some() && self.stream.is_restart(sample) {
+            let t0 = Instant::now();
+            due = self.flush();
+            self.drained = false;
+            self.follow_host();
+            if route_trace() {
+                eprintln!(
+                    "route-trace {:9.3} {:p} changeover to card={} drained {} in {:.1} ms",
+                    clock(),
+                    self,
+                    self.on_card,
+                    due.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
         // a VP9 key frame says the picture's size and colour (they are not in the container)
         if let Some(g) = self.stream.declared_picture(sample) {
             self.geometry = g;
         }
         let annex_b = self.stream.input(sample, self.need_headers).map_err(CodecError::Decode)?;
         if self.mft.is_none() {
-            let mft = Mft::new(self.api, &self.gpu, &self.stream.spec(self.format)).map_err(CodecError::Decode)?;
+            let t0 = Instant::now();
+            let mft = Mft::new(self.api, &self.gpu, &self.stream.spec(self.format), self.on_card).map_err(CodecError::Decode)?;
+            if route_trace() {
+                eprintln!("route-trace {:9.3} {:p} new mft card={} in {:.1} ms", clock(), self, self.on_card, t0.elapsed().as_secs_f64() * 1000.0);
+            }
             self.mft = Some(mft);
             self.size_checked = false;
             self.need_headers = true;
@@ -316,7 +403,10 @@ impl VideoDecoder for MfDecoder {
         });
         let copying = (self.timings.readback + self.timings.convert).saturating_sub(spent);
         self.timings.decode += t0.elapsed().saturating_sub(copying);
-        r
+        r.map(|out| {
+            due.extend(out);
+            due
+        })
     }
 
     fn flush(&mut self) -> Vec<DecodedFrame> {
@@ -336,6 +426,10 @@ impl VideoDecoder for MfDecoder {
     }
 
     fn reset(&mut self) {
+        if route_trace() && self.on_card != wants_card(self.format) {
+            eprintln!("route-trace {:9.3} {:p} reset changes route to card={}", clock(), self, !self.on_card);
+        }
+        self.follow_host();
         // after a seek no reference picture survives
         if gpu::ensure_com().is_ok() && self.mft.as_ref().map(Mft::flush).transpose().is_err() {
             self.mft = None;
