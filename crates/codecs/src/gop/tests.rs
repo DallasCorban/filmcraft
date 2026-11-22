@@ -1291,3 +1291,54 @@ fn once_a_scrub_back_is_over_its_worker_ends_and_the_cache_is_within_its_budget_
     assert!(st.bytes <= c.cache_budget(8 << 20));
     assert!(st.frames.contains_key(&150_000), "the frame last asked for stays");
 }
+
+/// A cache whose host plays a preview while `playing` is set (see `GopCache::play_ahead`).
+fn playing_cache(playing: &Arc<std::sync::atomic::AtomicBool>) -> GopCache {
+    let mut c = GopCache::new(None);
+    c.play_ahead = true;
+    c.test_playing = Some(playing.clone());
+    c
+}
+
+#[test]
+fn a_playing_clip_decodes_ahead_and_its_out_of_order_requests_never_restart_the_decoder() {
+    // GOPs of 48, 8 pictures in flight: a 4K camera file through a frame-threaded decoder
+    let s = samples(400, 48, 8, false);
+    let playing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let c = playing_cache(&playing);
+    // frame workers ask out of order and leap ahead of the playhead (a lead of up to 20)
+    for i in [1usize, 3, 2, 20, 4, 5, 25, 6, 44, 30, 7, 8, 64, 50, 9, 10] {
+        assert_eq!(index_of(&c.frame(&s, i as i64 * 1000).expect("frame")), i);
+    }
+    assert_eq!(s.resets.load(Ordering::Relaxed), 1, "one seek, at the start; the decoder only went forwards");
+    // the decode-ahead runs on past the furthest request by itself: the next frames are cached
+    // before anyone asks
+    let t0 = Instant::now();
+    while s.decodes.load(Ordering::Relaxed) < 64 + 8 && t0.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let fed = s.decodes.load(Ordering::Relaxed);
+    assert!(fed > 64 + 8, "fed {fed} samples: nothing decoded past the furthest request");
+    for i in 65..72 {
+        assert_eq!(index_of(&c.frame(&s, i as i64 * 1000).expect("frame")), i);
+    }
+    assert_eq!(s.resets.load(Ordering::Relaxed), 1);
+    // playing stops: a frame elsewhere gets the decoder back, exactly
+    playing.store(false, Ordering::Relaxed);
+    assert_eq!(index_of(&c.frame(&s, 300_000).expect("frame")), 300);
+    assert_eq!(index_of(&c.frame(&s, 12_000).expect("frame")), 12);
+}
+
+#[test]
+fn a_playing_request_beyond_the_decode_ahead_takes_the_decoder_back() {
+    let s = samples(400, 48, 8, false);
+    let playing = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let c = playing_cache(&playing);
+    assert_eq!(index_of(&c.frame(&s, 5_000).expect("frame")), 5);
+    // a loop back, and a jump far ahead: each is a seek, and the frame is the one asked for
+    assert_eq!(index_of(&c.frame(&s, 300_000).expect("frame")), 300);
+    assert_eq!(index_of(&c.frame(&s, 1_000).expect("frame")), 1);
+    assert_eq!(index_of(&c.frame(&s, 2_000).expect("frame")), 2);
+    assert!(s.resets.load(Ordering::Relaxed) <= 3);
+    playing.store(false, Ordering::Relaxed);
+}
