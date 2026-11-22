@@ -111,12 +111,13 @@ pub struct Timings {
 }
 
 /// Whether decoded pictures of `format` are to stay on the card ([`surface`]): while the host plays
-/// a preview. Everything else a host decodes for (exports, frames cached while paused, a dragged
+/// a preview, or exports. Everything else a host decodes for (frames cached while paused, a dragged
 /// playhead) mostly wants the bytes, one picture at a time and not in order; there a decoder that
-/// holds pictures back keeps the card busy between requests, where this one would be waited for
-/// (an export took 9 % longer).
+/// holds pictures back keeps the card busy between requests, where this one would be waited for.
+/// (An export that still wanted the bytes took 9 % longer; one that draws them on the card, as the
+/// Pro Editor's does since D-2026-12-28-exports-on-card, gains: D-2026-12-28-exports-stay-on-card.)
 fn wants_card(format: SurfaceFormat) -> bool {
-    surface::on() && format == SurfaceFormat::Nv12 && filmcraft_codecs::host_playing()
+    surface::on() && format == SurfaceFormat::Nv12 && (filmcraft_codecs::host_playing() || filmcraft_codecs::host_exporting())
 }
 
 /// `FILMCRAFT_ROUTE_SWAP=keyframe`: a running decoder changes route only at its next keyframe,

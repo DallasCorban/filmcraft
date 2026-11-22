@@ -44,7 +44,7 @@ pub use audio::AudioFileSource;
 pub use avi::AviSource;
 pub use gop::{
     FRAME_BUDGET, GopStats, cached_bytes, gop_stats, live_decoders, play_ahead_runs, play_ahead_skips, play_ahead_stand_ins, release_idle, scrub_behind_runs, scrub_drains,
-    host_playing, set_host_playing, set_scrub_behind_budget,
+    host_exporting, host_playing, set_host_exporting, set_host_playing, set_scrub_behind_budget,
 };
 pub use mkv::MkvSource;
 pub use mp4::Mp4Source;

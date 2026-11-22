@@ -921,6 +921,21 @@ pub fn host_playing() -> bool {
     HOST_PLAYING.get().is_some_and(|f| f())
 }
 
+/// Asks the host whether it is exporting ([`set_host_exporting`]); unset: never.
+static HOST_EXPORTING: std::sync::OnceLock<fn() -> bool> = std::sync::OnceLock::new();
+
+/// Pro Editor layer: tell the card's decoders how to ask whether the host is exporting. Its
+/// pictures then stay on the card as they do while it plays (`media_foundation::surface`), for a
+/// host that draws them there; nothing else changes (the caches still go by [`host_playing`]).
+pub fn set_host_exporting(exporting: fn() -> bool) {
+    let _ = HOST_EXPORTING.set(exporting);
+}
+
+/// Whether the host says it is exporting ([`set_host_exporting`]; false when it never said).
+pub fn host_exporting() -> bool {
+    HOST_EXPORTING.get().is_some_and(|f| f())
+}
+
 /// Threads that run the caches' decoding (see [`isolated`]); `None` where none can be made.
 #[cfg(not(target_arch = "wasm32"))]
 fn decode_pool() -> Option<&'static rayon::ThreadPool> {
